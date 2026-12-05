@@ -103,6 +103,14 @@ def _plain(text: str) -> str:
     return re.sub(r"<[^>]{1,40}>", "", text)
 
 
+def md_to_html(text: str) -> str:
+    """Модель отвечает в Markdown: **жирный** и `код` → разметка Telegram."""
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+    text = re.sub(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])", r"<i>\1</i>", text)
+    text = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", text)
+    return text.replace("&", "&amp;").replace("&amp;lt;", "&lt;").replace("&amp;gt;", "&gt;")
+
+
 def send(chat_id, token, text, buttons=None):
     payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
     if buttons:
@@ -158,31 +166,146 @@ def load_pricelist() -> str:
 """
 
 
+DEFAULT_BASE_URL = "https://api.neurozal.ru/v1"
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1017"
+# Актуальные имена моделей Нейрозала (алиасы приводятся к каноничному виду)
+MODEL_ALIASES = {
+    "deepseek-v4.1-flash": DEFAULT_MODEL,
+    "deepseek-v4.1-flash-1017": DEFAULT_MODEL,
+    "deepseek-v4.1-chat": "DeepSeek-V4.1-Chat",
+}
+# Порядок поиска ключа: сначала Telegram-конфиг, затем Касса (её правит интерфейс),
+# затем корневой config.json. Файлы перечитываются на каждый запрос,
+# поэтому новый ключ из Кассы подхватывается без перезапуска ботов.
+LLM_CONFIG_FILES = (
+    PROJECT_DIR / "telegram_calc_config.json",
+    STUDIO_ROOT / "kassa_desktop" / "config.json",
+    STUDIO_ROOT / "config.json",
+)
+
+
+def _norm_model(model: str) -> str:
+    model = (model or "").strip()
+    return MODEL_ALIASES.get(model.lower(), model or DEFAULT_MODEL)
+
+
+def _llm_from_file(path: Path) -> dict:
+    """Достаёт base_url/api_key/model из одного JSON-файла (плоско или через ai.providers)."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, str] = {}
+    for key, names in (
+        ("api_key", ("llm_api_key", "neuro_api_key", "neurozal_api_key", "api_key")),
+        ("base_url", ("llm_base_url", "neuro_base_url", "neurozal_base_url", "base_url")),
+        ("model", ("llm_model", "neuro_model", "neurozal_model", "model")),
+    ):
+        for name in names:
+            value = data.get(name)
+            if isinstance(value, str) and value.strip():
+                out[key] = value.strip()
+                break
+    ai = data.get("ai") if isinstance(data.get("ai"), dict) else {}
+    providers = ai.get("providers") if isinstance(ai.get("providers"), dict) else {}
+    provider = providers.get("neurozal") or providers.get(ai.get("active_provider") or "") or {}
+    if isinstance(provider, dict):
+        for key, name in (("api_key", "api_key"), ("base_url", "base_url"), ("model", "model")):
+            value = provider.get(name)
+            if key not in out and isinstance(value, str) and value.strip():
+                out[key] = value.strip()
+    return out
+
+
 def load_llm_config() -> dict:
-    """Загружаем настройки Нейрозала из config.json"""
-    cfg_path = STUDIO_ROOT / "config.json"
-    if cfg_path.exists():
+    """Настройки Нейрозала: telegram_calc_config.json / kassa_desktop/config.json / config.json.
+
+    Побеждает файл, изменённый последним, — поэтому ключ, сохранённый в интерфейсе
+    Кассы, сразу применяется и в Telegram-боте, и в Авито-боте (файлы читаются
+    на каждый запрос, кеша нет).
+    """
+    env_key = (os.getenv("NEUROZAL_API_KEY") or os.getenv("LLM_API_KEY") or "").strip()
+    best: dict[str, tuple[float, str]] = {}
+    for path in LLM_CONFIG_FILES:
+        part = _llm_from_file(path)
         try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            ai = data.get("ai", {})
-            neurozal = ai.get("providers", {}).get("neurozal", {})
-            return {
-                "base_url": neurozal.get("base_url", "https://api.neurozal.ru/v1"),
-                "api_key": neurozal.get("api_key", ""),
-                "model": neurozal.get("model", "DeepSeek-V4.1-Flash-1017"),
-                "enabled": neurozal.get("enabled", False),
-            }
-        except Exception:
-            pass
-    return {"base_url": "", "api_key": "", "model": "", "enabled": False}
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        for key, value in part.items():
+            if key not in best or mtime > best[key][0]:
+                best[key] = (mtime, value)
+    api_key = env_key or (best["api_key"][1] if "api_key" in best else "")
+    return {
+        "base_url": best.get("base_url", (0, DEFAULT_BASE_URL))[1] or DEFAULT_BASE_URL,
+        "api_key": api_key,
+        "model": _norm_model(best.get("model", (0, ""))[1]),
+        "enabled": bool(api_key),
+    }
+
+
+_RU_RE = re.compile(r"[А-Яа-яЁё]")
+_LAT_RE = re.compile(r"[A-Za-z]")
+_MARK_RE = re.compile(
+    r"(?:let'?s\s+craft|final\s+answer|draft(?:\s+answer)?|answer\s*:|готовый\s+ответ|ответ\s+клиенту)\s*[:\-—]",
+    re.I,
+)
+
+
+def clean_llm_text(text: str) -> str:
+    """Убирает reasoning-теги и англоязычные черновики, оставляя только ответ на русском."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    # теги размышлений (в т.ч. незакрытые)
+    t = re.sub(r"<\s*/?\s*(?:think|thinking|reasoning)\b[^>]*>", " ", t, flags=re.I)
+    t = re.sub(r"<\s*(?:think|thinking|reasoning)\b[^>]*>.*$", " ", t, flags=re.I | re.S)
+    # всё до последнего маркера черновика («Let's craft:» и т.п.)
+    marks = list(_MARK_RE.finditer(t))
+    if marks:
+        t = t[marks[-1].end():]
+    t = t.lstrip(" \n:—-\"«'")
+    # англоязычный черновик перед русским ответом
+    if _RU_RE.search(t) and _LAT_RE.search(t):
+        for i, ch in enumerate(t):
+            if _RU_RE.match(ch) and (i == 0 or t[i - 1] in " \n.!?:;—-»\"'("):
+                head, tail = t[:i], t[i:]
+                if len(_RU_RE.findall(head)) <= len(_LAT_RE.findall(head)) // 4 \
+                        and len(_RU_RE.findall(tail)) >= 2 * len(_LAT_RE.findall(tail)):
+                    t = tail
+                    break
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
+
+def _post_llm(url: str, headers: dict, payload: dict):
+    """POST с отключённым reasoning; при 400 повторяет без этих полей."""
+    bodies = [
+        {**payload, "reasoning_effort": "none", "thinking": {"type": "disabled"},
+         "chat_template_kwargs": {"enable_thinking": False}},
+        dict(payload),
+    ]
+    resp = None
+    for body in bodies:
+        resp = requests.post(url, json=body, headers=headers, timeout=90)
+        if resp.status_code == 200:
+            return resp
+        if resp.status_code != 400:
+            break
+        print("[i] LLM: шлюз отклонил отключение reasoning, повтор без этих полей")
+    return resp
 
 
 def ask_llm(user_message: str, chat_id: int) -> str:
     """Запрос в LLM Нейрозала с историей и прайсом."""
     cfg = load_llm_config()
     if not cfg["api_key"] or not cfg["enabled"]:
-        return ("Извините, сейчас режим живых ответов временно недоступен. "
-                "Воспользуйтесь кнопками меню ниже или позвоните: " + PHONE)
+        print("[!] LLM: ключ Нейрозала не найден в telegram_calc_config.json / kassa_desktop/config.json / config.json")
+        return ("Не могу подключиться к нейросети: не задан ключ Нейрозала. "
+                "Введите его в Кассе → Настройки → Подключения. "
+                "Пока подскажу по кнопкам меню ниже или по телефону: " + PHONE)
     
     # Загружаем историю
     if chat_id not in CHAT_HISTORY:
@@ -191,7 +314,8 @@ def ask_llm(user_message: str, chat_id: int) -> str:
     
     # Системный промпт с прайсом
     pricelist = load_pricelist()
-    system_prompt = f"""Ты — старший менеджер студии реставрации дисков и бережного шиномонтажа «PROTECTOR» (Чебоксары, Мясокомбинатский проезд, 14к1, тел. 8 (8352) 59-07-99).
+    system_prompt = f"""Выдавай ТОЛЬКО готовый короткий ответ клиенту на русском языке (2–4 предложения). Категорически запрещено писать рассуждения, черновики и английский текст.
+Ты — старший менеджер студии реставрации дисков и бережного шиномонтажа «PROTECTOR» (Чебоксары, Мясокомбинатский проезд, 14к1, тел. 8 (8352) 59-07-99).
 Отвечай вежливо, коротко и точно по прайсу. При необходимости уточняй детали или предлагай прислать фото дисков.
 
 АКТУАЛЬНЫЙ ПРАЙС:
@@ -216,12 +340,18 @@ def ask_llm(user_message: str, chat_id: int) -> str:
             "model": cfg["model"],
             "messages": messages,
             "temperature": 0.3,
-            "max_tokens": 400,
+            "max_tokens": 2000,
         }
-        resp = requests.post(url, json=payload, headers=headers, timeout=30)
+        resp = _post_llm(url, headers, payload)
+        if resp.status_code != 200:
+            print(f"[!] LLM HTTP {resp.status_code}: {resp.text[:300]}")
         resp.raise_for_status()
         data = resp.json()
-        answer = data["choices"][0]["message"]["content"].strip()
+        message = (data.get("choices") or [{}])[0].get("message") or {}
+        # строго content: reasoning_content — внутренние черновики модели
+        answer = clean_llm_text(message.get("content") or "")
+        if not answer:
+            raise ValueError("пустой ответ модели")
         
         # Сохраняем в историю
         history.append(("user", user_message))
@@ -373,7 +503,7 @@ def handle_message(token: str, chat_id: int, text: str) -> None:
         answer = ask_llm(text, chat_id)
         # Добавляем кнопки меню под ответ
         buttons = [[{"text": "📋 Меню услуг", "callback_data": "restart"}]]
-        send(chat_id, token, answer, buttons)
+        send(chat_id, token, md_to_html(answer), buttons)
         return
     
     send(chat_id, token, "Нажмите /start, чтобы открыть меню 🙌")

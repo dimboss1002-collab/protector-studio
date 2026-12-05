@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 import time
 from datetime import datetime
@@ -69,49 +70,213 @@ def get_pricelist() -> str:
 - Шиномонтаж R16-18: от 200 ₽/колесо
 - Шиномонтаж R19+: от 250 ₽/колесо
 
-Контакты: 8 (8352) 59-07-99
-Адрес: Мясокомбинатский проезд, 14к1, Чебоксары
+Адрес: г. Чебоксары, Мясокомбинатский проезд, 14к1 (ежедневно 09:00–20:00)
 Гарантия: 2 года
 """
 
 
+def _llm_settings(cfg: dict[str, Any]) -> dict[str, str]:
+    """Ключ/URL/модель Нейрозала: kassa_desktop/config.json -> tg_bot/telegram_calc_config.json -> config.json.
+
+    Файлы перечитываются на каждый запрос, поэтому новый ключ из интерфейса
+    Кассы подхватывается сразу — без перезапуска Авито- и Telegram-бота.
+    """
+    merged: dict[str, tuple[float, str]] = {}
+    for path in (
+        CONFIG_FILE,
+        APP_DIR / "tg_bot" / "telegram_calc_config.json",
+        APP_DIR / "config.json",
+    ):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            mtime = path.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        found: dict[str, str] = {}
+        for key, names in (
+            ("api_key", ("neuro_api_key", "llm_api_key", "neurozal_api_key")),
+            ("base_url", ("neuro_base_url", "llm_base_url", "neurozal_base_url")),
+            ("model", ("neuro_model", "llm_model", "neurozal_model")),
+        ):
+            for name in names:
+                value = data.get(name)
+                if key not in found and isinstance(value, str) and value.strip():
+                    found[key] = value.strip()
+        ai = data.get("ai") if isinstance(data.get("ai"), dict) else {}
+        provider = (ai.get("providers") or {}).get("neurozal") or {}
+        for key, name in (("api_key", "api_key"), ("base_url", "base_url"), ("model", "model")):
+            value = provider.get(name) if isinstance(provider, dict) else None
+            if key not in found and isinstance(value, str) and value.strip():
+                found[key] = value.strip()
+        # Побеждает файл, изменённый последним (ключ из интерфейса Кассы — сразу в работу)
+        for key, value in found.items():
+            if key not in merged or mtime > merged[key][0]:
+                merged[key] = (mtime, value)
+    for key, name in (("api_key", "neuro_api_key"), ("base_url", "neuro_base_url"), ("model", "neuro_model")):
+        value = cfg.get(name)
+        if key not in merged and isinstance(value, str) and value.strip():
+            merged[key] = (0.0, value.strip())
+    model = merged.get("model", (0.0, ""))[1]
+    if model.lower() in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", ""):
+        model = "DeepSeek-V4.1-Flash-1017"
+    return {
+        "api_key": merged.get("api_key", (0.0, ""))[1],
+        "base_url": merged.get("base_url", (0.0, "https://api.neurozal.ru/v1"))[1] or "https://api.neurozal.ru/v1",
+        "model": model,
+    }
+
+
+_RU_RE = re.compile(r"[А-Яа-яЁё]")
+_LAT_RE = re.compile(r"[A-Za-z]")
+_MARK_RE = re.compile(
+    r"(?:let'?s\s+craft|final\s+answer|draft(?:\s+answer)?|answer\s*:|готовый\s+ответ|ответ\s+клиенту)\s*[:\-—]",
+    re.I,
+)
+
+
+def clean_llm_text(text: str) -> str:
+    """Убирает reasoning-теги и англоязычные черновики, оставляя только ответ на русском."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    t = re.sub(r"<\s*/?\s*(?:think|thinking|reasoning)\b[^>]*>", " ", t, flags=re.I)
+    t = re.sub(r"<\s*(?:think|thinking|reasoning)\b[^>]*>.*$", " ", t, flags=re.I | re.S)
+    marks = list(_MARK_RE.finditer(t))
+    if marks:
+        t = t[marks[-1].end():]
+    t = t.lstrip(" \n:—-\"«'")
+    if _RU_RE.search(t) and _LAT_RE.search(t):
+        for i, ch in enumerate(t):
+            if _RU_RE.match(ch) and (i == 0 or t[i - 1] in " \n.!?:;—-»\"'("):
+                head, tail = t[:i], t[i:]
+                if len(_RU_RE.findall(head)) <= len(_LAT_RE.findall(head)) // 4 \
+                        and len(_RU_RE.findall(tail)) >= 2 * len(_LAT_RE.findall(tail)):
+                    t = tail
+                    break
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
+
+SAFE_REPLY = (
+    "Здравствуйте! Пришлите, пожалуйста, фото дисков прямо в этот чат Авито — так мы точно "
+    "рассчитаем стоимость. Приезжайте на осмотр: г. Чебоксары, Мясокомбинатский проезд, 14к1, "
+    "ежедневно с 09:00 до 20:00. Или нажмите кнопку «Позвонить» в объявлении Авито."
+)
+
+# Фильтр правил Авито: телефон, мессенджеры и внешние ссылки в чат попадать не должны
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+7|8)[\s\-()]*\d{3,4}[\s\-()]*\d{2,3}[\s\-()]*\d{2}[\s\-()]*\d{2}(?!\d)"
+    r"|(?<!\d)\d{10,11}(?!\d)"
+)
+_MESSENGER_RE = re.compile(
+    r"\b(?:telegram\w*|телеграм\w*|whats?\s?app\w*|ватсап\w*|вотсап\w*|whatsapp\w*"
+    r"|viber|вайбер\w*|skype|скайп\w*|tg|вк|vk|вконтакте)\b",
+    re.I,
+)
+_LINK_RE = re.compile(
+    r"(?:https?://|www\.)\S+|\b(?:wa\.me|t\.me|vk\.me|telegram\.me|api\.whatsapp\.com)\S*",
+    re.I,
+)
+
+
+def sanitize_for_avito(text: str) -> str:
+    """Вырезает телефоны, мессенджеры и ссылки — защита профиля от блокировки за увод сделки."""
+    t = (text or "").strip()
+    if not t:
+        return SAFE_REPLY
+    t = _LINK_RE.sub(" ", t)
+    t = _MESSENGER_RE.sub(" ", t)
+    t = _PHONE_RE.sub(" ", t)
+    # чистим следы вырезания: пустые скобки, висящая пунктуация, лишние пробелы
+    t = re.sub(r"\(\s*\)|\[\s*\]", " ", t)
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+    t = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", t)
+    t = re.sub(r"[—–-]\s*(?=[.!?]|$)", "", t)
+    t = re.sub(r"\n{3,}", "\n\n", t).strip(" ,;:-—\n")
+    # убираем строки-подписи без значения, оставшиеся после вырезания номера
+    t = re.sub(r"(?im)^[ \t]*(?:телефон|тел\.?|контакт\w*|whatsapp|telegram)\s*:?[ \t]*$", "", t)
+    t = re.sub(r"\n{3,}", "\n\n", t).strip()
+    if len(re.findall(r"[А-Яа-яЁёA-Za-z]", t)) < 10:
+        return SAFE_REPLY
+    return t
+
+
+def _post_neurozal(url: str, headers: dict, payload: dict):
+    """POST с отключённым reasoning; при 400 повторяет без этих полей."""
+    bodies = [
+        {**payload, "reasoning_effort": "none", "thinking": {"type": "disabled"},
+         "chat_template_kwargs": {"enable_thinking": False}},
+        dict(payload),
+    ]
+    resp = None
+    for body in bodies:
+        resp = requests.post(url, headers=headers, json=body, timeout=90)
+        if resp.status_code == 200:
+            return resp
+        if resp.status_code != 400:
+            break
+        log.info("Neurozal отклонил отключение reasoning (400), повтор без этих полей")
+    return resp
+
+
 def call_neurozal(prompt: str, cfg: dict[str, Any]) -> str:
     """Вызывает API Нейрозала для генерации ответа."""
-    api_key = cfg.get("neuro_api_key") or "sk-free-ddddddddd"
-    model = cfg.get("neuro_model") or "deepseek-v4.1-flash"
-    base_url = cfg.get("neuro_base_url") or "https://neuro-api.ru/v1"
+    settings = _llm_settings(cfg)
+    api_key = settings["api_key"]
+    model = settings["model"]
+    base_url = settings["base_url"]
+    if not api_key:
+        log.error("Neurozal API key not found in kassa_desktop/config.json or tg_bot/telegram_calc_config.json")
+        return "Здравствуйте! Мы получили ваше сообщение. Менеджер ответит в ближайшее время. Спасибо за обращение!"
     
-    pricelist = get_pricelist()
-    system_prompt = f"""Ты — менеджер студии покраски дисков PROTECTOR (Чебоксары).
+    pricelist = sanitize_for_avito(get_pricelist())
+    system_prompt = f"""Выдавай ТОЛЬКО готовый короткий ответ клиенту на русском языке (2–4 предложения). Категорически запрещено писать рассуждения, черновики и английский текст.
+Ты — менеджер студии покраски дисков PROTECTOR (Чебоксары).
 Отвечай вежливо, профессионально, кратко. Используй наш прайс-лист ниже.
-Всегда указывай цены в рублях, контакты и адрес при запросе.
+Всегда указывай цены в рублях и адрес при запросе.
 
 {pricelist}
 
-Если клиент интересуется услугой, которой нет в прайсе — вежливо скажи, что уточнишь и перезвонишь.
+ПРАВИЛА АВИТО (нарушать нельзя — за это блокируют профиль):
+- НИКОГДА не пиши номер телефона и любые цифровые комбинации, похожие на телефонный номер.
+- НИКОГДА не упоминай WhatsApp, Telegram, Viber, мессенджеры, соцсети, e-mail и внешние ссылки.
+- Не предлагай «связаться напрямую», «написать в мессенджер» или перейти на другой сайт.
+- Общение только в этом чате Авито.
+
+Вместо контактов всегда предлагай один из вариантов:
+- прислать фото дисков прямо в этот чат Авито — так мы точно рассчитаем стоимость;
+- приехать на осмотр: г. Чебоксары, Мясокомбинатский проезд, 14к1, ежедневно с 09:00 до 20:00;
+- нажать кнопку «Позвонить» прямо в объявлении Авито.
+
+Если клиент интересуется услугой, которой нет в прайсе — вежливо скажи, что уточнишь и ответишь здесь же в чате.
 """
     
     try:
-        resp = requests.post(
+        resp = _post_neurozal(
             f"{base_url}/chat/completions",
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
-            json={
+            payload={
                 "model": model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt},
                 ],
                 "temperature": 0.7,
-                "max_tokens": 500,
+                "max_tokens": 2000,
             },
-            timeout=30,
         )
+        if resp.status_code != 200:
+            log.error(f"Neurozal HTTP {resp.status_code}: {resp.text[:300]}")
         resp.raise_for_status()
         data = resp.json()
-        return data["choices"][0]["message"]["content"].strip()
+        message = (data.get("choices") or [{}])[0].get("message") or {}
+        # строго content: reasoning_content — внутренние черновики модели
+        answer = clean_llm_text(message.get("content") or "")
+        return answer or "Здравствуйте! Мы получили ваше сообщение. Менеджер ответит в ближайшее время."
     except Exception as e:
         log.error(f"Neurozal API error: {e}")
         return "Здравствуйте! Мы получили ваше сообщение. Менеджер ответит в ближайшее время. Спасибо за обращение!"
@@ -149,7 +314,7 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                 log.info(f"Chat {idx+1}: Incoming message: {text[:100]}")
                 
                 # Генерируем ответ через Нейрозал
-                response = call_neurozal(text, cfg)
+                response = sanitize_for_avito(call_neurozal(text, cfg))
                 log.info(f"Chat {idx+1}: Generated response: {response[:100]}")
                 
                 # Вводим ответ

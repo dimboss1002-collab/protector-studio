@@ -640,27 +640,49 @@ def tab_settings(book: ExcelBook, catalog: dict) -> None:
             st.rerun()
 
         st.divider()
-        st.write("**Нейрозал (API для Авито-бота)**")
-        
+        st.write("**Нейрозал (API для Telegram- и Авито-бота)**")
+
+        NEURO_MODELS = ["DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Chat"]
+
         neuro_api_key = st.text_input(
             "API ключ Нейрозала",
-            value=cfg.get("neuro_api_key") or "sk-free-ddddddddd",
+            value=cfg.get("neuro_api_key") or "",
             type="password",
-            placeholder="sk-free-...",
+            placeholder="sk-...",
             key="neuro_key_input"
         )
-        
+
+        neuro_base_url = st.text_input(
+            "Адрес API Нейрозала",
+            value=cfg.get("neuro_base_url") or "https://api.neurozal.ru/v1",
+            key="neuro_url_input"
+        )
+
+        saved_model = cfg.get("neuro_model") or NEURO_MODELS[0]
+        if saved_model.lower() in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"):
+            saved_model = NEURO_MODELS[0]
         neuro_model = st.selectbox(
             "Модель LLM",
-            ["deepseek-v4.1-flash", "deepseek-v4.1-chat", "gpt-4-turbo"],
-            index=0,
+            NEURO_MODELS,
+            index=NEURO_MODELS.index(saved_model) if saved_model in NEURO_MODELS else 0,
             key="neuro_model_select"
         )
-        
+
         if st.button("💾 Сохранить ключ Нейрозала", key="save_neuro"):
-            cfg["neuro_api_key"] = neuro_api_key
+            cfg["neuro_api_key"] = neuro_api_key.strip()
             cfg["neuro_model"] = neuro_model
+            cfg["neuro_base_url"] = neuro_base_url.strip()
             cat.save_config(cfg)
+            # Дублируем в Telegram-бот, чтобы он подхватил ключ без перезапуска
+            tg_config_path = PROJECT_DIR.parent / "tg_bot" / "telegram_calc_config.json"
+            try:
+                tg_cfg = json.loads(tg_config_path.read_text(encoding="utf-8")) if tg_config_path.exists() else {}
+                tg_cfg["llm_base_url"] = cfg["neuro_base_url"]
+                tg_cfg["llm_api_key"] = cfg["neuro_api_key"]
+                tg_cfg["llm_model"] = neuro_model
+                tg_config_path.write_text(json.dumps(tg_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception as e:
+                st.warning(f"⚠️ telegram_calc_config.json не обновлён: {e}")
             st.success(f"✓ Ключ сохранён. Модель: {neuro_model}")
         
         st.divider()

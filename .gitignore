@@ -1,0 +1,47 @@
+# ==== Личные конфиги и секреты (никогда не коммитить) ====
+kassa_desktop/config.json
+config.json
+avito_config.json
+tg_bot/telegram_calc_config.json
+*_config.json
+
+# ==== Сессии и профили браузера ====
+avito_profile/
+
+# ==== Локальные базы, бэкапы и тестовые данные ====
+kassa_desktop/data/
+kassa_desktop/backups/
+backups/
+kassa_desktop/test_kassa.xlsx
+kassa_desktop/sample_studio.xlsx
+*.xlsx
+*.db
+*.db-journal
+*.sqlite
+
+# ==== Виртуальные окружения и кэш Python ====
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ==== Логи, блокировки, служебные файлы ====
+*.log
+*.bak
+*.lock
+.update_pending.json
+tg_bot/tg_calculator.lock
+
+# ==== Сборки и архивы ====
+*.zip
+dist/
+build/
+
+# ==== Streamlit / IDE ====
+.streamlit/secrets.toml
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

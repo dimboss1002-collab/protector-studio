@@ -1,0 +1,11 @@
+{
+  "avito_user_id": "",
+  "avito_session": "",
+  "telegram_bot_token": "",
+  "telegram_chat_id": "",
+  "telegram_auth_users": [],
+  "poll_seconds": 5,
+  "db_path": "avito_dialogs.db",
+  "avito_api_base": "https://www.avito.ru",
+  "greeting": "PROTECTOR · покраска и ремонт дисков, шиномонтаж. Чебоксары, Мясокомбинатский проезд, 14к1 · 8 (8352) 59-07-99"
+}

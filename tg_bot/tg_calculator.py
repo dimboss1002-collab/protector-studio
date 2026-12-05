@@ -1,0 +1,552 @@
+"""Телеграм-бот-калькулятор «PROTECTOR» (Чебоксары) — гибридный режим.
+
+Режим 1 (кнопки): мгновенный расчёт без токенов.
+Режим 2 (живой текст): через Нейрозал deepseek-v4.1-flash с историей и прайсом.
+
+Команда /update скачивает свежий архив с GitHub и обновляет код.
+Релиз: https://github.com/dimboss1002-collab/protector-avito-updates/raw/main/protector-avito.zip
+
+Запуск:
+  TELEGRAM_CALC_TOKEN=<токен> python tg_calculator.py
+(или укажите token в telegram_calc_config.json)
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from collections import deque
+
+import requests
+
+PROJECT_DIR = Path(__file__).resolve().parent
+STUDIO_ROOT = PROJECT_DIR.parent  # C:\agents\protector-studio
+GITHUB_UPDATE = "https://github.com/dimboss1002-collab/protector-avito-updates/raw/main/protector-avito.zip"
+TELEGRAM_API = "https://api.telegram.org"
+
+SERVICES = [
+    {"k": "shinomontazh", "service": "Шиномонтаж / балансировка", "base": 800, "per": 0, "units": 0},
+    {"k": "pokraska", "service": "Покраска диска", "base": 1500, "per": 100, "units": 0},
+    {"k": "pravka", "service": "Правка диска", "base": 1000, "per": 80, "units": 0},
+    {"k": "protochka", "service": "Проточка", "base": 800, "per": 60, "units": 0},
+    {"k": "remont", "service": "Ремонт шин", "base": 400, "per": 30, "units": 0},
+    {"k": "dimet", "service": "Димет / сварка", "base": 200, "per": 0, "units": 0},
+]
+SIZES = list(range(13, 24))  # R13 .. R23
+PAINT_COLORS = ["черный глянец", "черный сатин", "графит (мерседес)", "алюмохром",
+                "австр. серебро", "со своим цветом"]
+PAINT_TYPES = ["стандартная", "оригинальная"]  # 0 или 1
+
+# Шиномонтаж: типы авто и доступные радиусы
+SHINO_TYPES = [
+    ("Легковые", "light", list(range(13, 23))),   # R13-R22
+    ("Кроссоверы / Внедорожники / Минивэны", "suv", list(range(14, 22))),  # R14-R21
+    ("Джипы", "jeep", list(range(15, 23))),        # R15-R22+
+    ("Газель / Транзит", "gazel", []),             # без радиуса
+]
+
+# Прайс шиномонтажа (цена за 1 колесо, полный комплекс: снятие+монтаж+балансировка)
+SHINO_PRICE = {
+    ("light", 13): 400, ("light", 14): 400, ("light", 15): 475, ("light", 16): 500,
+    ("light", 17): 600, ("light", 18): 700, ("light", 19): 825, ("light", 20): 950,
+    ("light", 21): 950, ("light", 22): 950,
+    ("suv", 14): 650, ("suv", 15): 650, ("suv", 16): 650, ("suv", 17): 800,
+    ("suv", 18): 800, ("suv", 19): 950, ("suv", 20): 950, ("suv", 21): 1100,
+    ("jeep", 15): 1000, ("jeep", 16): 1000, ("jeep", 17): 1000, ("jeep", 18): 1000,
+    ("jeep", 19): 1000, ("jeep", 20): 1000, ("jeep", 21): 1100, ("jeep", 22): 1100,
+    ("gazel", None): 650,  # 4 100 ₽ за 6 колёс или 650₽/колесо
+}
+
+# Прайс покраски дисков (цена за комплект 4 диска: стандартная, оригинальная)
+PAINT_PRICE = {
+    13: (9000, 10000), 14: (9000, 10000), 15: (11500, 13000), 16: (12500, 14500),
+    17: (14500, 16500), 18: (16000, 18500), 19: (17000, 20500), 20: (19000, 22000),
+    21: (20500, 24500), 22: (21500, 26500), 23: (22500, 28000),
+}  # (стандартная, оригинальная)
+PHONE = "8 (8352) 59-07-99"
+ADDRESS = "Мясокомбинатский проезд, 14к1, Чебоксары"
+
+
+def load_token() -> str:
+    token = os.getenv("TELEGRAM_CALC_TOKEN", "")
+    cfg = PROJECT_DIR / "telegram_calc_config.json"
+    if cfg.exists():
+        try:
+            token = json.loads(cfg.read_text(encoding="utf-8")).get("telegram_calc_token") or token
+        except (OSError, ValueError):
+            pass
+    if not token:
+        print("[!] Задайте TELEGRAM_CALC_TOKEN (или telegram_calc_config.json)")
+    return token
+
+
+# ------------------------------------------------------------- telegram api
+def api(method: str, token: str, **kwargs):
+    url = f"{TELEGRAM_API}/bot{token}/{method}"
+    r = requests.post(url, json=kwargs, timeout=60)
+    try:
+        data = r.json()
+    except ValueError:
+        return {"ok": False, "error_description": r.text}
+    return data
+
+
+def _plain(text: str) -> str:
+    """Убираем HTML-теги — аварийный вариант, если Telegram не разобрал разметку."""
+    return re.sub(r"<[^>]{1,40}>", "", text)
+
+
+def send(chat_id, token, text, buttons=None):
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if buttons:
+        payload["reply_markup"] = {"inline_keyboard": buttons}
+    res = api("sendMessage", token, **payload)
+    if not res.get("ok"):
+        # Telegram отверг HTML (например, символ "<" в тексте) — шлём простым текстом,
+        # иначе сообщение молча пропадает и бот «молчит».
+        print(f"[!] sendMessage HTML failed: {res.get('description')} — повтор без разметки")
+        payload.pop("parse_mode", None)
+        payload["text"] = _plain(text)
+        res = api("sendMessage", token, **payload)
+        if not res.get("ok"):
+            print(f"[!] sendMessage failed: {res.get('description')}")
+    return res
+
+
+def keyboard(callback_tuples: list[tuple[str, str]], width: int = 2) -> list[list[dict]]:
+    rows: list[list[dict]] = []
+    for i in range(0, len(callback_tuples), width):
+        rows.append([{"text": label, "callback_data": data} for label, data in callback_tuples[i:i + width]])
+    return rows
+
+
+def build_menu() -> str:
+    lines = ["🛞 <b>Калькулятор PROTECTOR</b>", "Выберите услугу:"]
+    return "\n".join(lines)
+
+
+def fmt(price: int) -> str:
+    return f"{price:,}".replace(",", " ") + " ₽"
+
+
+# ---------------------------------------------------------------- state/calc
+STATE: dict[int, dict] = {}
+CHAT_HISTORY: dict[int, deque] = {}  # последние 6 сообщений каждого пользователя для контекста LLM
+
+
+def load_pricelist() -> str:
+    """Загружаем актуальный прайс из C:\\agents\\protector-studio\\pricelist.txt"""
+    pricelist_path = STUDIO_ROOT / "pricelist.txt"
+    if pricelist_path.exists():
+        try:
+            return pricelist_path.read_text(encoding="utf-8")
+        except Exception:
+            pass
+    # Fallback: упрощённый прайс
+    return """Прайс PROTECTOR (Чебоксары):
+Шиномонтаж R13-15: 450-500₽/колесо, R16-17: 500-550₽, R18+: 600-700₽
+Покраска дисков R16: 12 500₽ за комплект (4 шт), R17: 13 500₽, R18: 14 500₽ (стандартные цвета)
+Правка диска: от 1 500₽/шт, Проточка: от 800₽, Димет: от 400₽
+Телефон: 8 (8352) 59-07-99, Адрес: Мясокомбинатский пр., 14к1, Чебоксары
+"""
+
+
+def load_llm_config() -> dict:
+    """Загружаем настройки Нейрозала из config.json"""
+    cfg_path = STUDIO_ROOT / "config.json"
+    if cfg_path.exists():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            ai = data.get("ai", {})
+            neurozal = ai.get("providers", {}).get("neurozal", {})
+            return {
+                "base_url": neurozal.get("base_url", "https://api.neurozal.ru/v1"),
+                "api_key": neurozal.get("api_key", ""),
+                "model": neurozal.get("model", "DeepSeek-V4.1-Flash-1017"),
+                "enabled": neurozal.get("enabled", False),
+            }
+        except Exception:
+            pass
+    return {"base_url": "", "api_key": "", "model": "", "enabled": False}
+
+
+def ask_llm(user_message: str, chat_id: int) -> str:
+    """Запрос в LLM Нейрозала с историей и прайсом."""
+    cfg = load_llm_config()
+    if not cfg["api_key"] or not cfg["enabled"]:
+        return ("Извините, сейчас режим живых ответов временно недоступен. "
+                "Воспользуйтесь кнопками меню ниже или позвоните: " + PHONE)
+    
+    # Загружаем историю
+    if chat_id not in CHAT_HISTORY:
+        CHAT_HISTORY[chat_id] = deque(maxlen=6)
+    history = CHAT_HISTORY[chat_id]
+    
+    # Системный промпт с прайсом
+    pricelist = load_pricelist()
+    system_prompt = f"""Ты — старший менеджер студии реставрации дисков и бережного шиномонтажа «PROTECTOR» (Чебоксары, Мясокомбинатский проезд, 14к1, тел. 8 (8352) 59-07-99).
+Отвечай вежливо, коротко и точно по прайсу. При необходимости уточняй детали или предлагай прислать фото дисков.
+
+АКТУАЛЬНЫЙ ПРАЙС:
+{pricelist}
+
+Примеры ответов:
+- «Лада Веста R16 легковой комплексный шиномонтаж = 2 000₽ за 4 колеса (500₽/колесо)»
+- «Покраска R17 стандартный цвет = 13 500₽ за комплект (4 диска), пескоструй и подготовка включены»
+- «Правка литого диска от 1 500₽, точная цена после осмотра. Пришлите фото повреждений»
+"""
+    
+    # Собираем сообщения
+    messages = [{"role": "system", "content": system_prompt}]
+    for role, content in history:
+        messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": user_message})
+    
+    try:
+        url = cfg["base_url"].rstrip("/") + "/chat/completions"
+        headers = {"Authorization": f"Bearer {cfg['api_key']}", "Content-Type": "application/json"}
+        payload = {
+            "model": cfg["model"],
+            "messages": messages,
+            "temperature": 0.3,
+            "max_tokens": 400,
+        }
+        resp = requests.post(url, json=payload, headers=headers, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        answer = data["choices"][0]["message"]["content"].strip()
+        
+        # Сохраняем в историю
+        history.append(("user", user_message))
+        history.append(("assistant", answer))
+        return answer
+    
+    except Exception as e:
+        print(f"[!] LLM error: {e}")
+        return ("Извините, не удалось получить ответ от нейросети. "
+                "Воспользуйтесь кнопками меню ниже или позвоните: " + PHONE)
+
+
+
+def calc_price(service: dict, size: int | None, color: str | None = None, count: int | None = None) -> int:
+    price = service["base"] + ((size or 0) * service["per"])
+    if count:
+        price *= count
+    return price
+
+
+def quote_text(state: dict) -> str:
+    sv = SERVICES[state["sv"]]
+    if sv["k"] == "shinomontazh":
+        car_type = state.get("car_type")
+        size = state.get("size")
+        if car_type == "gazel":
+            price_one = SHINO_PRICE[("gazel", None)]
+            price_set = 4100  # 6 колёс Газели, округлённо
+            lines = ["🛞 <b>Ваш расчёт PROTECTOR</b>",
+                     "Услуга: Шиномонтаж / балансировка",
+                     "Тип авто: Газель / Транзит (все диаметры)",
+                     "",
+                     f"💰 Цена за комплект (6 колёс) = <b>{fmt(price_set)}</b>",
+                     f"За 1 колесо = {fmt(price_one)}",
+                     "",
+                     f"📞 {PHONE}\n📍 {ADDRESS}"]
+            return "\n".join(lines)
+        else:
+            price_one = SHINO_PRICE.get((car_type, size), 500)
+            price_set = price_one * 4
+            car_label = next((name for name, key, _ in SHINO_TYPES if key == car_type), "—")
+            lines = ["🛞 <b>Ваш расчёт PROTECTOR</b>",
+                     "Услуга: Шиномонтаж / балансировка",
+                     f"Тип авто: {car_label}",
+                     f"Диаметр: R{size}",
+                     "",
+                     f"💰 Цена за комплект (4 колеса) = <b>{fmt(price_set)}</b>",
+                     f"За 1 колесо = {fmt(price_one)}",
+                     "",
+                     "ℹ️ Профиль &lt; 45 — доп. +150 ₽/колесо",
+                     f"📞 {PHONE}\n📍 {ADDRESS}"]
+            return "\n".join(lines)
+    else:
+        size = state.get("size")
+        color = state.get("color")
+        paint_type = state.get("paint_type")
+        lines = ["🛞 <b>Ваш расчёт PROTECTOR</b>",
+                 f"Услуга: {sv['service']}",
+                 f"Диаметр: {f'R{size}' if size else '—'}"]
+        if sv["k"] == "pokraska":
+            if size and size in PAINT_PRICE:
+                std_price, orig_price = PAINT_PRICE[size]
+                price = orig_price if paint_type == 1 else std_price
+                paint_label = PAINT_TYPES[paint_type] if paint_type in (0, 1) else "стандартная"
+                lines.append(f"Тип: {paint_label}")
+                lines.append(f"Цвет: {color or 'свой'}")
+                lines.append("")
+                lines.append(f"💰 <b>{fmt(price)} за комплект (4 диска)</b>")
+            else:
+                price = calc_price(sv, size, color)
+                lines.append(f"Цвет: {color or 'свой'}")
+                lines.append("")
+                lines.append(f"💰 <b>{fmt(price)}</b>")
+        else:
+            price = calc_price(sv, size, color)
+            lines.append("")
+            lines.append(f"💰 <b>{fmt(price)}</b>")
+        lines.append("")
+        lines.append("🚗 Точная цена после осмотра.")
+        lines.append(f"📞 {PHONE}\n📍 {ADDRESS}")
+        return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ update
+def do_update(chat_id: int, token: str) -> None:
+    send(chat_id, token, "⬇️ Скачиваю обновление…")
+    try:
+        r = requests.get(GITHUB_UPDATE, timeout=120, stream=True)
+        r.raise_for_status()
+        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
+            for chunk in r.iter_content(65536):
+                tmp.write(chunk)
+            tmp_path = Path(tmp.name)
+        if not zipfile.is_zipfile(tmp_path):
+            raise ValueError("Файл не является ZIP")
+        backed_up = 0
+        with zipfile.ZipFile(tmp_path) as z:
+            for name in z.namelist():
+                if name.endswith("/"):
+                    continue
+                rel = name.split("/", 1)[-1]
+                if not rel:
+                    continue
+                target = (PROJECT_DIR / rel).resolve()
+                if not str(target).startswith(str(PROJECT_DIR)) or target.name in ("avito_dialogs.db", "config.json"):
+                    continue
+                if target.exists():
+                    bak = target.with_suffix(target.suffix + ".bak")
+                    shutil.copy2(target, bak)
+                    backed_up += 1
+                z.extract(name, PROJECT_DIR)
+        tmp_path.unlink(missing_ok=True)
+        send(chat_id, token, f"✅ Обновлено. Файлов: {len(list(PROJECT_DIR.glob('*.py')))} (бэкапов: {backed_up}). "
+                             "Перезапустите бота.")
+    except Exception as exc:  # noqa: BLE001
+        send(chat_id, token, f"⚠️ Ошибка обновления: {exc}")
+
+
+# ------------------------------------------------------------------- handle
+def handle_message(token: str, chat_id: int, text: str) -> None:
+    text = (text or "").strip()
+    
+    # Команды
+    if text in ("/start", "Меню"):
+        STATE.pop(chat_id, None)
+        buttons = keyboard([(sv["service"], f"sv:{i}") for i, sv in enumerate(SERVICES)])
+        buttons.append([{"text": "📋 Полный прайс", "callback_data": "price"}])
+        send(chat_id, token,
+             "🛞 <b>PROTECTOR</b> — студия реставрации дисков и шиномонтаж, Чебоксары\n"
+             "Мясокомбинатский пр., 14к1 · 📞 " + PHONE + "\n\n"
+             "Выберите услугу кнопками <b>или напишите вопрос</b> — отвечу сразу 👇",
+             buttons)
+        return
+    if text == "/update":
+        do_update(chat_id, token)
+        return
+    if text == "/help":
+        send(chat_id, token, "Команды: /start — меню, /price — прайс.\n\nИли просто напишите вопрос — я отвечу!")
+        return
+    if text == "/price":
+        send(chat_id, token, build_price_text())
+        return
+    
+    # Гибридный режим: произвольный текст → Нейрозал
+    # Любое не-команда и не-пустое сообщение идёт в LLM
+    if text and not text.startswith("/"):
+        # Показываем «печатает» пока ждём ответа
+        api("sendChatAction", token, chat_id=chat_id, action="typing")
+        answer = ask_llm(text, chat_id)
+        # Добавляем кнопки меню под ответ
+        buttons = [[{"text": "📋 Меню услуг", "callback_data": "restart"}]]
+        send(chat_id, token, answer, buttons)
+        return
+    
+    send(chat_id, token, "Нажмите /start, чтобы открыть меню 🙌")
+
+
+def start_service(token: str, chat_id: int) -> None:
+    st = STATE[chat_id]
+    sv = SERVICES[st["sv"]]
+    if sv["k"] == "shinomontazh":
+        ask_car_type(token, chat_id)
+    elif sv["units"]:
+        buttons = keyboard([(f"{n} колеса", f"cnt:{n}") for n in (2, 4)] + [("1 колесо", "cnt:1")], width=2)
+        send(chat_id, token, f"Сколько колёс? ({sv['service']})", buttons)
+    else:
+        ask_size(token, chat_id)
+
+
+def ask_car_type(token: str, chat_id: int) -> None:
+    buttons = keyboard([(name, f"car:{key}") for name, key, _ in SHINO_TYPES], width=1)
+    send(chat_id, token, "Выберите тип автомобиля:", buttons)
+
+
+def ask_size(token: str, chat_id: int) -> None:
+    st = STATE.get(chat_id, {})
+    sv = SERVICES[st.get("sv", 0)]
+    if sv["k"] == "shinomontazh":
+        car_type = st.get("car_type")
+        if not car_type:
+            ask_car_type(token, chat_id)
+            return
+        radii = next((sizes for _, key, sizes in SHINO_TYPES if key == car_type), SIZES)
+        buttons = keyboard([(f"R{s}", f"shino:{car_type}:{s}") for s in radii], width=5)
+        send(chat_id, token, "Выберите диаметр диска:", buttons)
+    else:
+        buttons = keyboard([(f"R{s}", f"sz:{s}") for s in SIZES], width=5)
+        send(chat_id, token, "Диаметр диска:", buttons)
+
+
+def confirm_color(token: str, chat_id: int) -> None:
+    buttons = keyboard([(c, f"cl:{i}") for i, c in enumerate(PAINT_COLORS)], width=1)
+    send(chat_id, token, "Выберите цвет:", buttons)
+
+
+def ask_paint_type(token: str, chat_id: int) -> None:
+    buttons = keyboard([(t, f"ptype:{i}") for i, t in enumerate(PAINT_TYPES)], width=2)
+    send(chat_id, token, "Выберите тип покраски:", buttons)
+
+
+def handle_callback(token: str, chat_id: int, data: str, cb_id: str) -> None:
+    try:
+        _route_callback(token, chat_id, data)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[!] callback '{data}' failed: {type(exc).__name__}: {exc}")
+        send(chat_id, token, "⚠️ Не удалось рассчитать. Позвоните: " + PHONE,
+             [[{"text": "📋 Меню услуг", "callback_data": "restart"}]])
+    finally:
+        api("answerCallbackQuery", token, callback_query_id=cb_id)
+
+
+def _route_callback(token: str, chat_id: int, data: str) -> None:
+    st = STATE.setdefault(chat_id, {"sv": 0})
+    if data.startswith("sv:"):
+        st["sv"] = int(data.split(":")[1])
+        start_service(token, chat_id)
+    elif data.startswith("car:"):
+        car_type = data.split(":")[1]
+        st["car_type"] = car_type
+        if car_type == "gazel":
+            send(chat_id, token, quote_text(st))
+        else:
+            ask_size(token, chat_id)
+    elif data.startswith("shino:"):
+        # Формат: shino:<car_type>:<radius>, например shino:light:15
+        parts = data.split(":")
+        if len(parts) < 3:
+            raise ValueError(f"bad shino callback: {data}")
+        car_type = parts[1]
+        size = int(parts[2])
+        st["car_type"] = car_type
+        st["size"] = size
+        send(chat_id, token, quote_text(st))
+    elif data.startswith("cnt:"):
+        st["count"] = int(data.split(":")[1])
+        ask_size(token, chat_id)
+    elif data.startswith("sz:"):
+        raw = data.split(":")[1]
+        st["size"] = None if raw == "no" else int(raw)
+        sv = SERVICES[st["sv"]]
+        if sv["k"] == "pokraska":
+            ask_paint_type(token, chat_id)
+        else:
+            send(chat_id, token, quote_text(st))
+    elif data.startswith("ptype:"):
+        st["paint_type"] = int(data.split(":")[1])
+        confirm_color(token, chat_id)
+    elif data.startswith("cl:"):
+        idx = int(data.split(":")[1])
+        color = PAINT_COLORS[idx] if 0 <= idx < len(PAINT_COLORS) else "свой"
+        st["color"] = color
+        if color == "со своим цветом":
+            st["color"] = "свой цвет"
+        send(chat_id, token, quote_text(st))
+    elif data == "restart":
+        STATE.pop(chat_id, None)
+        handle_message(token, chat_id, "/start")
+    elif data == "price":
+        send(chat_id, token, build_price_text())
+
+
+
+def build_price_text() -> str:
+    return "\n".join([f"• {sv['service']} — от {sv['base']:,} ₽".replace(",", " ") for sv in SERVICES])
+
+
+# ------------------------------------------------------------------- main
+LOCK_FILE = PROJECT_DIR / "tg_calculator.lock"
+_LOCK_HANDLE = None
+
+
+def acquire_single_instance() -> bool:
+    """Защита от второго экземпляра: два поллера getUpdates дают 409 Conflict,
+    и бот начинает «молчать» на части кнопок."""
+    global _LOCK_HANDLE
+    handle = open(LOCK_FILE, "a+")
+    try:
+        try:
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except ImportError:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return False
+    _LOCK_HANDLE = handle
+    return True
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+    token = load_token()
+    if not token:
+        return 1
+    if not acquire_single_instance():
+        print("[i] Бот уже запущен в другом процессе — выходим.", flush=True)
+        return 0
+    print(f"[i] Калькулятор запущен. @ https://t.me/ ... (token len {len(token)})", flush=True)
+    offset = 0
+    while True:
+        try:
+            data = api("getUpdates", token, offset=offset, timeout=30)
+            if not data.get("ok"):
+                time.sleep(3)
+                continue
+            for upd in data.get("result", []):
+                offset = upd["update_id"] + 1
+                if "message" in upd:
+                    msg = upd["message"]
+                    chat_id = int(msg["chat"]["id"])
+                    text = str(msg.get("text") or "")
+                    handle_message(token, chat_id, text)
+                elif "callback_query" in upd:
+                    cb = upd["callback_query"]
+                    chat_id = int(cb["message"]["chat"]["id"])
+                    handle_callback(token, chat_id, str(cb.get("data", "")), str(cb["id"]))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[!] {exc}")
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

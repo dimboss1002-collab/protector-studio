@@ -1,858 +1,172 @@
-"""PROTECTOR Kassa v2 — Streamlit-приложение для учёта приходов и расчёта ЗП.
-
-НОВОЕ:
- * Вкладка Касса: заказ из услуг с красивыми карточками позиций
- * Вкладка Журнал: расчёт ЗП по периодам с детализацией по мастерам
- * Вкладка Справочники: полное управление услугами, мастерами и настройками Нейрозала
- * SQLite-кэш для мгновенной отрисовки без тормозов Яндекс Диска
- * Поддержка как тестовой, так и боевой копии Excel
- * st.form для блокировки перезагрузок при вводе данных
-"""
+"""Fast local PROTECTOR Kassa: SQLite first, queued Excel sync."""
 from __future__ import annotations
-
-from datetime import date, datetime, timedelta
+import json, sqlite3, threading, time, sys
+from datetime import date, datetime
 from pathlib import Path
-import json
-import sys
+from typing import Any
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
 
-import pandas as pd
-import streamlit as st
+HERE=Path(__file__).resolve().parent
+ROOT=HERE.parent
+sys.path.insert(0,str(ROOT))
+DB=HERE/'kassa.db'; CFG=HERE/'config.json'
+PAYMENTS=['Наличные','Карта СБ','По РС']
+SERVICES=['Покраска стандартная','Покраска оригинальная','Алмазная проточка стандартная','Алмазная проточка разноширокая','Пескоструй','Подготовка','Правка','Сварка','Димет','Шиномонтаж','Логотип','Подбор','Прочее']
+RATE_DEFAULTS={
+ 'Покраска стандартная':dict(zip(['R13','R14','R15','R16','R17','R18','R19','R20','R21','R22','МОТО'],[550,600,700,800,1000,1200,1300,1400,1500,1600,1000])),
+ 'Покраска оригинальная':dict(zip(['R13','R14','R15','R16','R17','R18','R19','R20','R21','R22','МОТО'],[700,800,950,1100,1350,1600,1700,1800,1900,2100,1300])),
+ 'Алмазная проточка стандартная':dict(zip(['R13','R14','R15','R16','R17','R18','R19','R20','R21','R22'],[900,900,1200,1500,1650,1800,2100,2400,2700,3000])),
+ 'Алмазная проточка разноширокая':dict(zip(['R13','R14','R15','R16','R17','R18','R19','R20','R21','R22'],[1100,1100,1500,1800,2000,2200,2600,2900,3300,3600])),
+ 'Пескоструй':dict(zip(['R13','R14','R15','R16','R17','R18','R19','R20','R21','R22','МОТО'],[450,500,600,700,850,950,1000,1100,1200,1300,700])),
+ 'Подготовка':dict(zip(['R13','R14','R15','R16','R17','R18','R19','R20','R21','R22','МОТО'],[400,450,500,600,700,800,900,1000,1100,1200,700]))}
+def cfg_read():
+ try:return json.loads(CFG.read_text(encoding='utf-8'))
+ except Exception:return {}
+def cfg_write(c):
+ tmp=CFG.with_suffix('.json.tmp');tmp.write_text(json.dumps(c,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(CFG)
+def excel_path():
+ c=cfg_read(); root_cfg={}
+ try: root_cfg=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
+ except Exception: pass
+ p=c.get('excel_path') or root_cfg.get('excel_path') or c.get('excel_file') or 'sample_studio.xlsx'; q=Path(p).expanduser()
+ return q if q.is_absolute() else (ROOT/q if (ROOT/q).exists() else HERE/q)
+def excel_payment(value):
+ v=(value or '').strip().lower()
+ return {'наличные':'наличные','карта сб':'по карте сб','по карте сб':'по карте сб','по рс':'по рс/терминал','по рс/терминал':'по рс/терминал'}.get(v,value)
+class Connection(sqlite3.Connection):
+ def __exit__(self, exc_type, exc, tb):
+  try:
+   if exc_type is None:self.commit()
+   else:self.rollback()
+  finally:self.close()
+  return False
+def dbconn():
+ c=sqlite3.connect(DB,timeout=10,factory=Connection);c.row_factory=sqlite3.Row;c.execute('PRAGMA journal_mode=WAL');return c
+def initdb():
+ with dbconn() as c:
+  c.executescript('''CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, date TEXT, client TEXT, radius TEXT, wheels INTEGER, status TEXT, payment TEXT, paid_date TEXT, total REAL, created TEXT);
+  CREATE TABLE IF NOT EXISTS services(id INTEGER PRIMARY KEY, order_id INTEGER, name TEXT, amount REAL, master TEXT, salary REAL);
+  CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY, date TEXT, category TEXT, comment TEXT, amount REAL, payment TEXT, master TEXT);
+  CREATE TABLE IF NOT EXISTS payouts(id INTEGER PRIMARY KEY, date TEXT, master TEXT, amount REAL, period TEXT);
+  CREATE TABLE IF NOT EXISTS sync_queue(id INTEGER PRIMARY KEY, payload TEXT, attempts INTEGER DEFAULT 0, error TEXT DEFAULT '', done INTEGER DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);''')
+  if not c.execute("SELECT 1 FROM settings WHERE key='rates'").fetchone():c.execute('INSERT INTO settings VALUES(?,?)',('rates',json.dumps(RATE_DEFAULTS)))
+initdb(); app=FastAPI(title='PROTECTOR Kassa')
 
-from excel_sync import ExcelBook, ExcelFileLockedError
-from updater import UPDATE_URL, APP_VERSION, Updater
-import catalog as cat
-
-APP_DIR = Path(__file__).resolve().parent
-PROJECT_DIR = APP_DIR
-PAY_METHODS = ["наличные", "по РС/терминал", "по карте СБ", "в кредит/рассрочку"]
-EXPENSE_CATEGORIES = [
-    "Аванс сотруднику",
-    "Расходники / краска / химия",
-    "Хознужды / инструмент",
-    "Возврат клиенту",
-    "Прочий расход",
-]
-
-SVCMETHOD_OPTS = ["manual", "percent", "fixed"]
-SVCMETHOD_LABEL = {"manual": "Ручной ввод", "percent": "% от суммы", "fixed": "Фикс. сумма ₽"}
-EMPMETHOD_OPTS = ["none", "percent", "fixed"]
-EMPMETHOD_LABEL = {"none": "Правило услуги", "percent": "% от суммы", "fixed": "Фикс. сумма ₽"}
-
-
-def get_workbook_path() -> Path:
-    cfg = cat._read_config()
-    ef = cfg.get("excel_file") or "sample_studio.xlsx"
-    p = Path(ef).expanduser()
-    return p if p.is_absolute() else APP_DIR / p
-
-
-def get_book() -> ExcelBook:
-    book = st.session_state.get("book")
-    target = get_workbook_path()
-    if book is None or str(book.path) != str(target):
-        book = ExcelBook(target)
-        st.session_state["book"] = book
-    return book
-
-
-def pick_sheet(book: ExcelBook, key: str) -> str:
-    sheets = book.sheets()
+def enqueue(payload, connection=None):
+ encoded=json.dumps(payload,ensure_ascii=False,default=lambda value:value.isoformat() if hasattr(value,'isoformat') else str(value))
+ if connection is not None:
+  connection.execute('INSERT INTO sync_queue(payload) VALUES(?)',(encoded,))
+ else:
+  with dbconn() as c:c.execute('INSERT INTO sync_queue(payload) VALUES(?)',(encoded,))
+def worker():
+ while True:
+  try:
+   with dbconn() as c: row=c.execute('SELECT * FROM sync_queue WHERE done=0 ORDER BY id LIMIT 1').fetchone()
+   if row:
     try:
-        default = book.default_sheet()
-    except Exception:  # noqa: BLE001
-        default = sheets[0]
-    index = sheets.index(default) if default in sheets else 0
-    return st.selectbox("Лист ведомости", list(sheets), index=index, key=key)
-
-
-def fmt_money(value: float) -> str:
-    v = float(value or 0)
-    return f"{v:,.0f}".replace(",", " ") + " ₽"
-
-
-def get_date_column(df: pd.DataFrame) -> str | None:
-    """Безопасно находит колонку с датой. Поддерживает 'Дата', 'дата', Unnamed: 0 и первую колонку с датами."""
-    # Прямой поиск по названиям
-    for col in df.columns:
-        if isinstance(col, str) and col.lower() in ('дата', 'date'):
-            return col
-    
-    # Если есть Unnamed: 0 и она содержит даты — используем её
-    if 'Unnamed: 0' in df.columns:
-        try:
-            test = pd.to_datetime(df['Unnamed: 0'], errors='coerce')
-            if test.notna().sum() > 0:
-                return 'Unnamed: 0'
-        except (ValueError, TypeError):
-            pass
-    
-    # Проверяем первую колонку
-    if len(df.columns) > 0:
-        first_col = df.columns[0]
-        try:
-            test = pd.to_datetime(df[first_col], errors='coerce')
-            if test.notna().sum() > 0:
-                return first_col
-        except (ValueError, TypeError):
-            pass
-    
-    # Ищем колонку с датами по типу
-    for col in df.columns:
-        try:
-            test = pd.to_datetime(df[col], errors='coerce')
-            if test.notna().sum() > 0:
-                return col
-        except (ValueError, TypeError):
-            pass
-    
-    return None
-
-
-# ------------------------------------------------------------------ справочники
-def _catalog_to_dfs(catalog: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
-    cols = ["Название", "Метод", "Значение", "Активна"]
-    services = catalog.get("services", [])
-    srv_df = pd.DataFrame(
-        [{"Название": s.get("name", ""),
-          "Метод": SVCMETHOD_LABEL.get(s.get("zp_method") or "manual", "Ручной ввод"),
-          "Значение": float(s.get("zp_value") or 0),
-          "Активна": bool(s.get("active", True))} for s in services],
-        columns=cols,
-    )
-    emp_df = pd.DataFrame(
-        [{"Имя": e.get("name", ""),
-          "Метод": EMPMETHOD_LABEL.get(e.get("zp_method") or "none", "Правило услуги"),
-          "Значение": float(e.get("zp_value") or 0),
-          "Активен": bool(e.get("active", True))} for e in catalog.get("employees", [])],
-        columns=["Имя", "Метод", "Значение", "Активен"],
-    )
-    return srv_df, emp_df
-
-
-_SVC_INV = {v: k for k, v in SVCMETHOD_LABEL.items()}
-_EMP_INV = {v: k for k, v in EMPMETHOD_LABEL.items()}
-
-
-def _dfs_to_catalog(srv_df: pd.DataFrame, emp_df: pd.DataFrame) -> dict:
-    services = []
-    for _, r in srv_df.iterrows():
-        name = str(r.get("Название") or "").strip()
-        if name:
-            services.append({
-                "name": name,
-                "zp_method": _SVC_INV.get(str(r.get("Метод") or ""), "manual"),
-                "zp_value": float(r.get("Значение") or 0),
-                "active": bool(r.get("Активна")),
-            })
-    employees = []
-    for _, r in emp_df.iterrows():
-        name = str(r.get("Имя") or "").strip()
-        if name:
-            employees.append({
-                "name": name,
-                "zp_method": _EMP_INV.get(str(r.get("Метод") or ""), "none"),
-                "zp_value": float(r.get("Значение") or 0),
-                "active": bool(r.get("Активен")),
-            })
-    return {"services": services, "employees": employees}
-
-
-# ================================================================ UI: КАССА (ЧАСТЬ 2)
-def tab_cassa(book: ExcelBook, catalog: dict) -> None:
-    """Касса: заказ из услуг с назначением мастеров."""
-    st.header("💰 Касса: Приход, Расход и ЗП")
-    
-    sheet = pick_sheet(book, "sheet_cassa")
-    service_names = [s.get("name") for s in catalog.get("services", []) if s.get("active")]
-    employee_names = [e.get("name") for e in catalog.get("employees", []) if e.get("active")]
-
-    # Режим: Приход или Расход
-    mode = st.radio("Тип операции", ["Приход по заказу", "Расход / Аванс"], horizontal=True, key="op_mode")
-
-    if mode == "Приход по заказу":
-        _tab_cassa_income(book, sheet, service_names, employee_names, catalog)
-    else:
-        _tab_cassa_expense(book, sheet, employee_names, catalog)
-
-
-def _tab_cassa_income(book: ExcelBook, sheet: str, service_names: list[str],
-                       employee_names: list[str], catalog: dict) -> None:
-    """Приход: заказ из услуг с расчётом ЗП."""
-    st.subheader("📥 Приход по заказу")
-
-    if not service_names:
-        st.warning("В справочнике нет активных услуг. Добавьте на вкладке «Справочники».")
-        return
-
-    # Инициализируем состояние позиций ВНЕ формы
-    if "income_positions" not in st.session_state:
-        st.session_state["income_positions"] = [{
-            "service": "",
-            "amount": 0.0,
-            "masters": [("", 0.0), ("", 0.0), ("", 0.0)]
-        }]
-
-    # === УПРАВЛЕНИЕ ПОЗИЦИЯМИ (вне формы, с callbacks) ===
-    st.subheader("📋 Позиции заказа")
-    st.caption("Вводите услуги, суммы и мастеров. Кнопки добавления/удаления работают без потери данных.")
-    
-    def add_position():
-        st.session_state["income_positions"].append({
-            "service": "",
-            "amount": 0.0,
-            "masters": [("", 0.0), ("", 0.0), ("", 0.0)]
-        })
-    
-    def remove_last_position():
-        if len(st.session_state["income_positions"]) > 1:
-            st.session_state["income_positions"].pop()
-    
-    btn_col1, btn_col2 = st.columns(2)
-    btn_col1.button("➕ Добавить ещё услугу", on_click=add_position, width="stretch")
-    btn_col2.button("🗑️ Удалить последнюю услугу", on_click=remove_last_position, width="stretch")
-
-    st.divider()
-
-    # === ФОРМА с позициями и кнопкой отправки ===
-    with st.form("income_form", clear_on_submit=True):
-        col1, col2 = st.columns([2, 2])
-        op_date = col1.date_input("Дата операции", date.today())
-        payment = col2.selectbox("Способ оплаты", PAY_METHODS, key="form_payment")
-        
-        description = st.text_input(
-            "Пояснение / заказ (клиент, диски, авто)",
-            placeholder="Диски R16 Андрей (черный глянец)",
-            key="form_desc"
-        )
-
-        st.divider()
-
-        # Рендерим карточки позиций
-        total_income = 0.0
-        total_zp = 0.0
-        positions = st.session_state.get("income_positions", [])
-
-        for pos_idx, pos in enumerate(positions):
-            with st.container(border=True):
-                st.markdown(f"**📦 Позиция {pos_idx + 1}**")
-                
-                # Верхняя строка: услуга и сумма
-                service_col, amount_col = st.columns([2, 1], vertical_alignment="top")
-                
-                with service_col:
-                    service = st.selectbox(
-                        "Услуга",
-                        service_names,
-                        index=service_names.index(pos["service"]) if pos["service"] in service_names else 0,
-                        key=f"inc_service_{pos_idx}",
-                        label_visibility="collapsed",
-                    )
-                
-                with amount_col:
-                    amount = st.number_input(
-                        "Сумма, ₽",
-                        min_value=0.0,
-                        value=pos["amount"],
-                        step=100.0,
-                        key=f"inc_amount_{pos_idx}",
-                        label_visibility="collapsed",
-                    )
-                
-                total_income += amount
-                
-                # Блок исполнителей: 3 колонки, каждая Мастер + ЗП
-                st.markdown("**👷 Исполнители (ЗП мастеров)**")
-                col1, col2, col3 = st.columns(3, gap="small")
-                
-                new_masters = []
-                for master_idx, col in enumerate([col1, col2, col3]):
-                    with col:
-                        label = "Мастер 1" if master_idx == 0 else ("Мастер 2" if master_idx == 1 else "Мастер 3 (опц.)")
-                        master_name = st.selectbox(
-                            label,
-                            [""] + employee_names,
-                            index=1 if (pos["masters"][master_idx][0] in employee_names and master_idx == 0) else 
-                                  (employee_names.index(pos["masters"][master_idx][0]) + 1 if pos["masters"][master_idx][0] in employee_names else 0),
-                            key=f"inc_master_{pos_idx}_{master_idx}",
-                        )
-                        
-                        zp_amount = st.number_input(
-                            "ЗП, ₽",
-                            min_value=0.0,
-                            value=pos["masters"][master_idx][1],
-                            step=50.0,
-                            key=f"inc_zp_{pos_idx}_{master_idx}",
-                        )
-                        total_zp += zp_amount
-                        new_masters.append((master_name, zp_amount))
-                
-                positions[pos_idx]["service"] = service
-                positions[pos_idx]["amount"] = amount
-                positions[pos_idx]["masters"] = new_masters
-
-        st.divider()
-        
-        # Сводка
-        credit = 0.0
-        if "кредит" in payment.lower():
-            credit = st.number_input("Сумма в кредит / рассрочку, ₽", min_value=0.0, value=total_income, step=500.0)
-        
-        margin = total_income - total_zp - credit
-
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Сумма прихода", fmt_money(total_income))
-        c2.metric("Итого ЗП", fmt_money(total_zp))
-        c3.metric("Осталось (маржа)", fmt_money(margin), delta_color="normal")
-        
-        if credit > 0:
-            st.caption(f"В кредит оформлено: {fmt_money(credit)}")
-
-        st.divider()
-        
-        # Кнопка отправки формы
-        submit = st.form_submit_button("✅ Провести приход", type="primary", width="stretch")
-        
-        if submit:
-            rows = [p for p in positions if p["amount"] > 0]
-            if not rows:
-                st.error("Добавьте хотя бы одну позицию с суммой > 0")
-                st.stop()
-            
-            ops = []
-            for idx, pos in enumerate(rows):
-                srv = pos["service"]
-                amt = pos["amount"]
-                
-                # Собираем мастеров с ненулевой ЗП
-                salaries = {}
-                for master_name, zp_amt in pos["masters"]:
-                    if master_name and zp_amt > 0:
-                        salaries[master_name] = zp_amt
-                
-                ops.append({
-                    "date": op_date,
-                    "payment": payment,
-                    "amount": amt,
-                    "credit": credit if idx == 0 else 0.0,
-                    "category": srv,
-                    "desc": description,
-                    "salaries": salaries,
-                })
-            
-            try:
-                res = book.append_many(ops, sheet)
-                flash_msg = f"✅ Приход зафиксирован: {description} — {fmt_money(total_income)} ({payment})"
-                st.session_state["flash_success"] = flash_msg
-                st.session_state["income_positions"] = []
-                st.session_state.pop("income_form", None)
-                st.success(flash_msg)
-                st.toast(f"✓ Записано {len(res.get('rows', []))} позиций · резервная копия сохранена", icon="✅")
-                st.rerun()
-            except ExcelFileLockedError:
-                st.error("❌ Файл открыт в Excel. Закройте и повторите.")
-            except Exception as e:
-                st.error(f"❌ Ошибка: {e}")
-
-
-def _tab_cassa_expense(book: ExcelBook, sheet: str, employee_names: list[str], catalog: dict) -> None:
-    """Расход / Аванс мастеру."""
-    st.subheader("📤 Расход и Авансы")
-
-    with st.form("expense_form", clear_on_submit=True):
-        col1, col2 = st.columns([2, 2])
-        op_date = col1.date_input("Дата", date.today())
-        exp_category = col2.selectbox("Категория расхода", EXPENSE_CATEGORIES, key="exp_cat")
-
-        # Если аванс — выбираем мастера
-        if "Аванс" in exp_category:
-            employee = st.selectbox("Мастер", employee_names, key="exp_emp")
-            exp_desc = f"Аванс {employee}"
-        else:
-            exp_desc = st.text_input("Комментарий к расходу", placeholder="Краска, инструмент и т.п.")
-            employee = None
-
-        col3, col4 = st.columns([2, 2])
-        exp_amount = col3.number_input("Сумма расхода, ₽", min_value=0.0, step=500.0)
-        exp_method = col4.selectbox("Способ списания", ["наличные", "по РС/терминал", "по карте СБ"], key="exp_method")
-
-        submit = st.form_submit_button("✅ Провести расход", type="primary", width="stretch")
-        
-        if submit:
-            if exp_amount <= 0:
-                st.error("Сумма должна быть больше 0")
-                st.stop()
-            
-            payment = f"расход ({exp_method})"
-            
-            try:
-                res = book.append({
-                    "date": op_date,
-                    "payment": payment,
-                    "amount": exp_amount,
-                    "credit": 0.0,
-                    "category": exp_category,
-                    "desc": exp_desc,
-                    "salaries": {},
-                }, sheet)
-                flash_msg = f"✅ Расход зафиксирован: {exp_desc} — {fmt_money(exp_amount)}"
-                st.session_state["flash_success"] = flash_msg
-                st.session_state.pop("expense_form", None)
-                st.success(flash_msg)
-                st.toast(f"✓ Операция проведена · строка {res.get('row')}", icon="✅")
-                st.rerun()
-            except ExcelFileLockedError:
-                st.error("❌ Файл открыт в Excel. Закройте и повторите.")
-            except Exception as e:
-                st.error(f"❌ Ошибка: {e}")
-
-
-# ================================================================ UI: ЖУРНАЛ И АНАЛИТИКА (ЧАСТЬ 3)
-def tab_journal(book: ExcelBook) -> None:
-    """Журнал операций и аналитика ЗП по периодам."""
-    st.header("📊 Журнал и Аналитика")
-    sheet = pick_sheet(book, "sheet_journal")
-    
-    # Кнопка принудительного обновления данных из Excel
-    if st.button("🔄 Обновить данные из Excel", help="Пересинхронизирует кэш с актуальным файлом Excel"):
-        try:
-            from cache_manager import rebuild_cache_from_excel, CacheDB
-            cache_path = book.path.parent / "data" / "cache.db"
-            db = CacheDB(cache_path)
-            rebuild_cache_from_excel(book.path, db, sheet)
-            st.success("✓ Данные обновлены из Excel")
-            st.rerun()
-        except Exception as e:
-            st.error(f"Ошибка обновления кэша: {e}")
-    
-    ops = book.read(sheet, use_cache=True)
-
-    if not ops:
-        st.info("В этом листе пока нет операций.")
-        return
-
-    # Фильтр по периодам
-    st.subheader("Выбор периода")
-    period_mode = st.radio("Быстрые фильтры", [
-        "Сегодня", "Вчера", "Текущая неделя", "Прошлая неделя",
-        "Текущий месяц", "Произвольный период"
-    ], horizontal=True)
-
-    today = date.today()
-    if period_mode == "Сегодня":
-        date_from, date_to = today, today
-    elif period_mode == "Вчера":
-        yesterday = today - timedelta(days=1)
-        date_from, date_to = yesterday, yesterday
-    elif period_mode == "Текущая неделя":
-        date_from = today - timedelta(days=today.weekday())
-        date_to = today
-    elif period_mode == "Прошлая неделя":
-        date_from = today - timedelta(days=today.weekday() + 7)
-        date_to = date_from + timedelta(days=6)
-    elif period_mode == "Текущий месяц":
-        date_from = today.replace(day=1)
-        date_to = today
-    else:
-        col1, col2 = st.columns(2)
-        date_from = col1.date_input("Дата ОТ", today - timedelta(days=30))
-        date_to = col2.date_input("Дата ДО", today)
-
-    filtered_ops = [o for o in ops if date_from <= o.get("date") <= date_to]
-
-    # Сводка кассы
-    st.subheader("Сводка кассы за период")
-    income_total = sum(o.get("income_total", 0) for o in filtered_ops)
-    expense_total = sum(o.get("expense_total", 0) for o in filtered_ops)
-    credit_total = sum(o.get("credit", 0) for o in filtered_ops)
-    salary_total = sum(o.get("salary_total", 0) for o in filtered_ops)
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("💵 Приход", fmt_money(income_total))
-    c2.metric("📤 Расход", fmt_money(expense_total))
-    c3.metric("💳 В кредит", fmt_money(credit_total))
-    c4.metric("👥 ЗП выплачено", fmt_money(salary_total))
-
-    # Таблица журнала
-    st.subheader("Операции")
-    if filtered_ops:
-        df = pd.DataFrame([
-            {
-                "Дата": o.get("date"),
-                "Приход ₽": o.get("income_total", 0),
-                "Расход ₽": o.get("expense_total", 0),
-                "Кредит ₽": o.get("credit", 0),
-                "Категория": o.get("category", ""),
-                "Пояснение": o.get("desc", ""),
-                "ЗП ₽": o.get("salary_total", 0),
-                "Мастера": ", ".join(f"{k}:{fmt_money(v)}" for k, v in o.get("salaries", {}).items()),
-            }
-            for o in filtered_ops
-        ])
-        df["Дата"] = pd.to_datetime(df["Дата"])
-        df = df.sort_values("Дата", ascending=False)
-        st.dataframe(df, width="stretch", hide_index=True)
-    else:
-        st.info("В выбранном периоде нет операций.")
-
-    # Расчёт ЗП по мастерам
-    st.divider()
-    st.subheader("📋 Расчёт ЗП мастеров за период")
-
-    # Собираем ЗП по мастерам
-    emp_zp: dict[str, float] = {}
-    for o in filtered_ops:
-        for name, amount in o.get("salaries", {}).items():
-            emp_zp[name] = emp_zp.get(name, 0.0) + amount
-
-    if emp_zp:
-        # Таблица по мастерам
-        emp_rows = []
-        for name, zp_earned in sorted(emp_zp.items()):
-            # Считаем авансы этого мастера за период (регистронезависимый поиск)
-            # Поддерживаем два формата:
-            # 1. Категория = "Аванс сотруднику", desc содержит имя мастера
-            # 2. Категория = имя мастера (старый формат)
-            name_lower = name.lower()
-            advances = sum(
-                o.get("expense_total", 0)
-                for o in filtered_ops
-                if (
-                    # Новый формат: категория содержит "аванс"
-                    ("аванс" in o.get("category", "").lower() 
-                     and name_lower in o.get("desc", "").lower())
-                    # Старый формат: категория = имя мастера
-                    or (name_lower in o.get("category", "").lower()
-                        and o.get("expense_total", 0) > 0)
-                )
-            )
-            to_pay = zp_earned - advances
-            emp_rows.append({
-                "Мастер": name,
-                "Начислено ₽": zp_earned,
-                "Авансы ₽": advances,
-                "К выплате ₽": to_pay,
-            })
-
-        emp_df = pd.DataFrame(emp_rows)
-        st.dataframe(emp_df, width="stretch", hide_index=True)
-
-        # Кнопка экспорта: UTF-8 с BOM (utf-8-sig) + разделитель ";" —
-        # российский Excel открывает русские имена и заголовки без кракозябр.
-        if st.button("📥 Экспортировать в CSV"):
-            csv = emp_df.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig")
-            st.download_button(
-                label="Скачать расчётный лист",
-                data=csv,
-                file_name=f"zp_raschet_{date_from}_{date_to}.csv",
-                mime="text/csv; charset=utf-8",
-            )
-    else:
-        st.info("В выбранном периоде нет ЗП.")
-
-
-# ================================================================ UI: СПРАВОЧНИКИ И НАСТРОЙКИ (ЧАСТЬ 4)
-def tab_settings(book: ExcelBook, catalog: dict) -> None:
-    """Справочники, настройки и конфиг Нейрозала."""
-    st.header("⚙️ Справочники и Настройки")
-
-    if "cat_work" not in st.session_state:
-        st.session_state["cat_work"] = catalog
-    work = st.session_state["cat_work"]
-    srv_df, emp_df = _catalog_to_dfs(work)
-
-    # Вкладки внутри настроек
-    sub1, sub2, sub3, sub4 = st.tabs([
-        "🛠️ Услуги",
-        "👷 Мастера",
-        "🔑 Подключения",
-        "🔄 Обновление",
-    ])
-
-    with sub1:
-        st.subheader("Справочник услуг")
-        st.caption("Метод ЗП: «% от суммы» — процент; «Фикс. сумма ₽» — фиксированная ставка; «Ручной ввод» — не автоматизировано.")
-        
-        srv_df = st.data_editor(
-            srv_df,
-            column_config={
-                "Название": st.column_config.TextColumn("Услуга", required=True),
-                "Метод": st.column_config.SelectboxColumn("Метод ЗП", options=list(SVCMETHOD_LABEL.values())),
-                "Значение": st.column_config.NumberColumn("%, либо ₽", min_value=0.0, step=1.0),
-                "Активна": st.column_config.CheckboxColumn("Активна"),
-            },
-            num_rows="dynamic",
-            hide_index=True,
-            width="stretch",
-            key="srv_editor",
-        )
-        
-        c1, c2 = st.columns(2)
-        if c1.button("🧹 Объединить опечатки", width="stretch"):
-            work = _dfs_to_catalog(srv_df, emp_df)
-            work = cat.apply_merge_to_catalog(work)
-            st.session_state["cat_work"] = work
-            st.success("✓ Дубли объединены (покраска/поркаска, димет/диимет и т.п.)")
-            st.rerun()
-
-    with sub2:
-        st.subheader("Справочник мастеров")
-        st.caption("«Правило услуги» = ставка берётся из услуги. Деактивация скрывает из выбора, не трогая историю.")
-        
-        emp_df = st.data_editor(
-            emp_df,
-            column_config={
-                "Имя": st.column_config.TextColumn("Мастер", required=True),
-                "Метод": st.column_config.SelectboxColumn("Ставка ЗП", options=list(EMPMETHOD_LABEL.values())),
-                "Значение": st.column_config.NumberColumn("%, либо ₽", min_value=0.0, step=1.0),
-                "Активен": st.column_config.CheckboxColumn("Активен"),
-            },
-            num_rows="dynamic",
-            hide_index=True,
-            width="stretch",
-            key="emp_editor",
-        )
-
-    with sub3:
-        st.subheader("Подключения")
-        
-        cfg = cat._read_config()
-        
-        st.write("**Excel-файл ведомости**")
-        excel_path = st.text_input(
-            "Путь к файлу (абсолютный или относительный от папки приложения)",
-            value=cfg.get("excel_file") or "sample_studio.xlsx",
-            key="excel_path_input"
-        )
-        
-        col1, col2 = st.columns(2)
-        if col1.button("🔍 Проверить подключение", key="test_excel"):
-            test_path = Path(excel_path).expanduser()
-            if not test_path.is_absolute():
-                test_path = APP_DIR / test_path
-            if test_path.exists():
-                st.success(f"✓ Файл найден: {test_path}")
-            else:
-                st.error(f"❌ Файл не найден: {test_path}")
-        
-        if col2.button("💾 Сохранить путь", key="save_excel_path"):
-            cfg["excel_file"] = excel_path
-            cat.save_config(cfg)
-            st.success(f"✓ Путь сохранён: {excel_path}")
-            st.rerun()
-
-        st.divider()
-        st.write("**Нейрозал (API для Telegram- и Авито-бота)**")
-
-        NEURO_MODELS = ["DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Chat"]
-
-        neuro_api_key = st.text_input(
-            "API ключ Нейрозала",
-            value=cfg.get("neuro_api_key") or "",
-            type="password",
-            placeholder="sk-...",
-            key="neuro_key_input"
-        )
-
-        neuro_base_url = st.text_input(
-            "Адрес API Нейрозала",
-            value=cfg.get("neuro_base_url") or "https://api.neurozal.ru/v1",
-            key="neuro_url_input"
-        )
-
-        saved_model = cfg.get("neuro_model") or NEURO_MODELS[0]
-        if saved_model.lower() in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"):
-            saved_model = NEURO_MODELS[0]
-        neuro_model = st.selectbox(
-            "Модель LLM",
-            NEURO_MODELS,
-            index=NEURO_MODELS.index(saved_model) if saved_model in NEURO_MODELS else 0,
-            key="neuro_model_select"
-        )
-
-        if st.button("💾 Сохранить ключ Нейрозала", key="save_neuro"):
-            cfg["neuro_api_key"] = neuro_api_key.strip()
-            cfg["neuro_model"] = neuro_model
-            cfg["neuro_base_url"] = neuro_base_url.strip()
-            cat.save_config(cfg)
-            # Дублируем в Telegram-бот, чтобы он подхватил ключ без перезапуска
-            tg_config_path = PROJECT_DIR.parent / "tg_bot" / "telegram_calc_config.json"
-            try:
-                tg_cfg = json.loads(tg_config_path.read_text(encoding="utf-8")) if tg_config_path.exists() else {}
-                tg_cfg["llm_base_url"] = cfg["neuro_base_url"]
-                tg_cfg["llm_api_key"] = cfg["neuro_api_key"]
-                tg_cfg["llm_model"] = neuro_model
-                tg_config_path.write_text(json.dumps(tg_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-            except Exception as e:
-                st.warning(f"⚠️ telegram_calc_config.json не обновлён: {e}")
-            st.success(f"✓ Ключ сохранён. Модель: {neuro_model}")
-        
-        st.divider()
-        st.write("**Telegram ID менеджеров и владельца**")
-        st.caption("Укажите через запятую ID пользователей Telegram, которые могут пользоваться ботом и получать уведомления с Авито.")
-        
-        tg_ids = st.text_input(
-            "Telegram ID (через запятую)",
-            value=cfg.get("telegram_ids") or "",
-            placeholder="123456789, 987654321",
-            key="tg_ids_input"
-        )
-        
-        if st.button("💾 Сохранить Telegram ID", key="save_tg_ids"):
-            cfg["telegram_ids"] = tg_ids.strip()
-            cat.save_config(cfg)
-            
-            # Также записываем в tg_bot/telegram_calc_config.json
-            tg_config_path = PROJECT_DIR.parent / "tg_bot" / "telegram_calc_config.json"
-            try:
-                if tg_config_path.exists():
-                    with open(tg_config_path, "r", encoding="utf-8") as f:
-                        tg_cfg = json.load(f)
-                else:
-                    tg_cfg = {}
-                
-                # Преобразуем строку ID в список чисел
-                ids_list = [int(x.strip()) for x in tg_ids.split(",") if x.strip().isdigit()]
-                tg_cfg["allowed_chat_ids"] = ids_list
-                
-                with open(tg_config_path, "w", encoding="utf-8") as f:
-                    json.dump(tg_cfg, f, ensure_ascii=False, indent=2)
-                
-                st.success(f"✓ Telegram ID сохранены: {', '.join(map(str, ids_list))}")
-            except Exception as e:
-                st.warning(f"⚠️ Не удалось обновить telegram_calc_config.json: {e}")
-
-    with sub4:
-        st.subheader("Обновление приложения")
-        st.markdown(f"Версия: **{APP_VERSION}** · раздача: [GitHub]({UPDATE_URL})")
-        
-        updater = Updater(APP_DIR)
-        if st.button("Проверить обновления", key="check_updates"):
-            with st.spinner("Проверяю…"):
-                info = updater.check()
-            if info.error:
-                st.error(info.error)
-            elif info.available:
-                st.warning(f"Доступна версия {info.latest}")
-                if info.notes:
-                    st.info(info.notes)
-            else:
-                st.success("✓ Установлена актуальная версия")
-
-    st.divider()
-    st.write("**Применить изменения справочников**")
-    if st.button("💾 Сохранить все справочники", type="primary", width="stretch"):
-        work = _dfs_to_catalog(srv_df, emp_df)
-        cat.save_catalog(work)
-        st.session_state["catalog"] = work
-        st.success("✓ Справочники обновлены и применены")
-        st.rerun()
-
-
-# ================================================================ UI: ПЕСОЧНИЦА АВИТО
-def _load_avito_generate():
-    """Лениво импортирует generate_avito_reply из корневого avito_daemon.py."""
-    root = str(APP_DIR.parent)
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    from avito_daemon import generate_avito_reply, load_config  # noqa: PLC0415
-    return generate_avito_reply, load_config
-
-
-def tab_avito_sandbox() -> None:
-    """Песочница Авито: тестовый диалог с тем же generate_avito_reply, что и в боте."""
-    st.header("🧪 Песочница Авито")
-    st.caption(
-        "Тот же generate_avito_reply, что использует бот. Диалог хранится только в этой сессии, "
-        "браузер Авито не открывается."
-    )
-
-    if "sandbox_history" not in st.session_state:
-        st.session_state["sandbox_history"] = []
-    history: list[dict] = st.session_state["sandbox_history"]
-
-    top1, top2 = st.columns([3, 1])
-    top1.markdown(f"**Сообщений в диалоге:** {len(history)}")
-    if top2.button("🗑️ Очистить диалог", width="stretch"):
-        st.session_state["sandbox_history"] = []
-        st.rerun()
-
-    for msg in history:
-        role = "user" if msg.get("role") == "user" else "assistant"
-        with st.chat_message(role):
-            st.write(msg.get("content", ""))
-
-    prompt = st.chat_input("Сообщение клиента… (например: «Здравствуйте, сколько стоит покраска дисков R16?»)")
-    if prompt:
-        history.append({"role": "user", "content": prompt})
-        try:
-            with st.spinner("Нейрозал печатает ответ…"):
-                generate_avito_reply, load_config = _load_avito_generate()
-                reply = generate_avito_reply(history, load_config())
-        except Exception as e:  # noqa: BLE001
-            reply = f"⚠️ Ошибка генерации: {e}"
-        history.append({"role": "assistant", "content": reply})
-        st.session_state["sandbox_history"] = history
-        st.rerun()
-
-
-def main() -> None:
-    st.set_page_config(page_title="PROTECTOR Kassa v2", page_icon="💰", layout="wide")
-    
-    # Показ flash-уведомлений вверху после rerun
-    if "flash_success" in st.session_state:
-        st.success(st.session_state.pop("flash_success"))
-    
-    book = get_book()
-    try:
-        book.ensure()
-    except Exception as exc:  # noqa: BLE001
-        st.error(f"Не удалось подготовить файл ведомости: {exc}")
-        return
-
-    catalog = st.session_state.get("catalog") or cat.get_catalog(book)
-
-    st.title("💰 PROTECTOR Kassa v2")
-    st.caption("Мясокомбинатский пр., 14к1 · 8 (8352) 59-07-99 · гарантия 2 года")
-
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
-        "💰 Касса",
-        "📊 Журнал и Аналитика",
-        "⚙️ Справочники",
-        "🧪 Песочница Авито",
-        "ℹ️ О приложении",
-    ])
-
-    with tab1:
-        tab_cassa(book, catalog)
-    with tab2:
-        tab_journal(book)
-    with tab3:
-        tab_settings(book, catalog)
-    with tab4:
-        tab_avito_sandbox()
-    with tab5:
-        st.markdown(f"""
-        ## PROTECTOR Kassa v2
-        
-        **Новые возможности:**
-        - 🚀 SQLite-кэш для мгновенной работы (даже с Яндекс Диска)
-        - 💰 Динамические заказы из услуг с расчётом ЗП
-        - 👷 Назначение мастеров на услуги (по ролям: покраска, пескоструй и т.п.)
-        - 📊 Аналитика ЗП по периодам с расчётом авансов
-        - 📋 Расчётные листы и экспорт в CSV
-        - ⚙️ Полное управление услугами, мастерами и настройками
-        - 🤖 Интеграция с Нейрозалом для Авито-бота
-        - ⚡ Красивые карточки позиций вместо тормозной таблицы
-        - 🔒 Блокировка перезагрузок при вводе (st.form)
-        
-        **Быстрые клавиши:**
-        - Вкладка 1 (К): Касса и приход
-        - Вкладка 2 (Ж): Журнал и аналитика
-        - Вкладка 3 (С): Справочники и настройки
-        
-        **Версия:** {APP_VERSION}
-        """)
-
-
-if __name__ == "__main__":
-    main()
+     from excel_sync import ExcelBook,ExcelFileLockedError
+     book=ExcelBook(excel_path()); payload=json.loads(row['payload']);book.append(payload)
+     with dbconn() as c:c.execute('UPDATE sync_queue SET done=1,error="" WHERE id=?',(row['id'],))
+    except Exception as e:
+     with dbconn() as c:c.execute('UPDATE sync_queue SET attempts=attempts+1,error=? WHERE id=?',(str(e)[:500],row['id']))
+     time.sleep(min(60,2+row['attempts']*3))
+   else:time.sleep(1)
+  except Exception:time.sleep(2)
+threading.Thread(target=worker,name='excel-sync',daemon=True).start()
+class OrderIn(BaseModel):date:str;client:str;radius:str;wheels:int=4;status:str;payment:str|None=None;services:list[dict[str,Any]]
+class ExpenseIn(BaseModel):category:str;comment:str='';amount:float;payment:str='Наличные';master:str|None=None
+class PayIn(BaseModel):payment:str
+class ChatIn(BaseModel):messages:list[dict[str,str]]
+@app.get('/',response_class=HTMLResponse)
+def home():return HTML
+@app.get('/api/bootstrap')
+def bootstrap():
+ c=cfg_read();cat=c.get('catalog',{})
+ with dbconn() as db:rates=json.loads(db.execute("SELECT value FROM settings WHERE key='rates'").fetchone()[0])
+ with dbconn() as db:
+  orders=[dict(x) for x in db.execute('SELECT * FROM orders ORDER BY id DESC')]; services=[dict(x) for x in db.execute('SELECT * FROM services ORDER BY id')]; expenses=[dict(x) for x in db.execute('SELECT * FROM expenses ORDER BY id DESC')]; payouts=[dict(x) for x in db.execute('SELECT * FROM payouts ORDER BY id DESC')]; sync=dict(db.execute('SELECT count(*) n,sum(done=0) pending FROM sync_queue').fetchone())
+ return {'services_catalog':SERVICES,'employees':[x['name'] for x in cat.get('employees',[]) if x.get('active',True)] or ['Мастер'],'payments':PAYMENTS,'rates':rates,'orders':orders,'services':services,'expenses':expenses,'payouts':payouts,'sync':sync,'excel_path':str(excel_path()),'neuro_model':c.get('neuro_model','')}
+@app.post('/api/orders')
+def create_order(data:OrderIn):
+ if not data.client.strip() or not data.services:raise HTTPException(400,'Укажите клиента и минимум одну работу')
+ if data.status not in ('Оплачено сразу','Готово, ожидает выдачи и оплаты'):raise HTTPException(400,'Неизвестный статус')
+ total=sum(max(0,float(s.get('amount') or 0)) for s in data.services)
+ with dbconn() as c:
+  cur=c.execute('INSERT INTO orders(date,client,radius,wheels,status,payment,paid_date,total,created) VALUES(?,?,?,?,?,?,?,?,?)',(data.date,data.client,data.radius,data.wheels,data.status,data.payment if data.status=='Оплачено сразу' else None,data.date if data.status=='Оплачено сразу' else None,total,datetime.now().isoformat(timespec='seconds')));oid=cur.lastrowid
+  for s in data.services:
+   amount=max(0,float(s.get('amount') or 0));master=(s.get('master') or '').strip();salary=max(0,float(s.get('salary') or 0));name=str(s.get('name') or 'Работа')
+   c.execute('INSERT INTO services(order_id,name,amount,master,salary) VALUES(?,?,?,?,?)',(oid,name,amount,master,salary))
+   # ЗП фиксируется по факту выполнения работ, даже если заказ ждёт оплаты.
+   enqueue({'date':date.fromisoformat(data.date),'category':name,'desc':f'Заказ #{oid} · {data.client} · {data.radius} · {data.wheels} шт.','payment':excel_payment(data.payment) if data.status=='Оплачено сразу' else 'наличные','amount':amount if data.status=='Оплачено сразу' else 0,'salaries':{master:salary} if master and salary else {}},c)
+ return {'id':oid,'total':total}
+@app.post('/api/orders/{oid}/pay')
+def pay_order(oid:int,data:PayIn):
+ if data.payment not in PAYMENTS:raise HTTPException(400,'Выберите способ оплаты')
+ with dbconn() as c:
+  o=c.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone()
+  if not o:raise HTTPException(404,'Заказ не найден')
+  if o['status']!='Готово, ожидает выдачи и оплаты':raise HTTPException(409,'Заказ уже оплачен')
+  c.execute("UPDATE orders SET status='Оплачено сразу',payment=?,paid_date=? WHERE id=?",(data.payment,date.today().isoformat(),oid))
+  sv=c.execute('SELECT * FROM services WHERE order_id=?',(oid,)).fetchall()
+  for s in sv:enqueue({'date':date.today(),'category':s['name'],'desc':f'Оплата заказа #{oid} · {o["client"]}','payment':excel_payment(data.payment),'amount':s['amount'],'salaries':{}},c)
+ return {'ok':True}
+@app.post('/api/expenses')
+def add_expense(d:ExpenseIn):
+ if d.amount<=0:raise HTTPException(400,'Сумма должна быть больше нуля')
+ with dbconn() as c:
+  c.execute('INSERT INTO expenses(date,category,comment,amount,payment,master) VALUES(?,?,?,?,?,?)',(date.today().isoformat(),d.category,d.comment,d.amount,d.payment,d.master))
+  enqueue({'date':date.today(),'category':d.category,'desc':(d.master+' · ' if d.master else '')+d.comment,'payment':'Расход ('+excel_payment(d.payment)+')','amount':d.amount,'salaries':{}},c)
+ return {'ok':True}
+@app.post('/api/payouts')
+def payout(d:ExpenseIn):
+ if d.amount<=0 or not d.master:raise HTTPException(400,'Укажите мастера и сумму')
+ with dbconn() as c:
+  c.execute('INSERT INTO payouts(date,master,amount,period) VALUES(?,?,?,?)',(date.today().isoformat(),d.master,d.amount,date.today().strftime('%Y-%m')))
+  c.execute('INSERT INTO expenses(date,category,comment,amount,payment,master) VALUES(?,?,?,?,?,?)',(date.today().isoformat(),'Аванс мастеру',d.comment,d.amount,d.payment,d.master))
+  enqueue({'date':date.today(),'category':'Аванс мастеру','desc':d.master+' · '+d.comment,'payment':'Расход ('+excel_payment(d.payment)+')','amount':d.amount,'salaries':{}},c)
+ return {'ok':True}
+@app.post('/api/payouts/close')
+def close_payout(d:ExpenseIn):
+ if not d.master or d.amount<=0:raise HTTPException(400,'Нет суммы к выплате')
+ with dbconn() as c:
+  c.execute('INSERT INTO payouts(date,master,amount,period) VALUES(?,?,?,?)',(date.today().isoformat(),d.master,d.amount,'Выплата'))
+  enqueue({'date':date.today(),'category':'Выплата ЗП','desc':d.master+' · закрытие периода','payment':'Расход ('+excel_payment(d.payment)+')','amount':d.amount,'salaries':{}},c)
+ return {'ok':True}
+@app.delete('/api/operations/{kind}/{ident}')
+def delete_op(kind:str,ident:int):
+ table={'expense':'expenses','order':'orders'}.get(kind)
+ if not table:raise HTTPException(400,'Нельзя удалить этот тип записи')
+ with dbconn() as c:
+  if kind=='order':c.execute('DELETE FROM services WHERE order_id=?',(ident,))
+  c.execute(f'DELETE FROM {table} WHERE id=?',(ident,))
+ return {'ok':True}
+@app.put('/api/settings')
+def settings(d:dict):
+ c=cfg_read();c['excel_path']=d.get('excel_path',c.get('excel_path',''));c['excel_file']=d.get('excel_path',c.get('excel_file',''));c['neuro_api_key']=d.get('neuro_api_key') or c.get('neuro_api_key','');c['neuro_model']=d.get('neuro_model',c.get('neuro_model',''));c['catalog']=c.get('catalog',{});c['catalog']['employees']=[{'name':n,'active':True,'zp_method':'none','zp_value':0} for n in d.get('employees',[]) if str(n).strip()];cfg_write(c)
+ with dbconn() as db:db.execute("UPDATE settings SET value=? WHERE key='rates'",(json.dumps(d.get('rates',RATE_DEFAULTS),ensure_ascii=False),))
+ return {'ok':True}
+@app.post('/api/avito')
+def avito(d:ChatIn):
+ try:
+  from avito_daemon import generate_avito_reply,load_config
+  return {'reply':generate_avito_reply(d.messages,load_config())}
+ except Exception as e:raise HTTPException(500,f'Avito: {e}')
+
+HTML='''<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PROTECTOR · Касса</title><style>
+:root{--bg:#f3f5f4;--ink:#18221e;--muted:#76817c;--green:#166b50;--lime:#d9f276;--line:#e4e9e6;--card:#fff;--red:#bd4e3a}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 Inter,"Segoe UI",sans-serif}button,input,select,textarea{font:inherit}button{border:0;border-radius:12px;background:var(--green);color:white;padding:12px 16px;min-height:44px;font-weight:650;cursor:pointer}button:hover{filter:brightness(1.08)}button.secondary{background:#e8efeb;color:var(--ink)}button.danger{background:#fff0ed;color:var(--red)}.shell{display:grid;grid-template-columns:248px 1fr;min-height:100vh}.side{background:#12241d;color:#ecf3ef;padding:26px 16px;display:flex;flex-direction:column;gap:8px}.brand{padding:5px 13px 25px;font-size:18px;font-weight:800;letter-spacing:.04em}.brand small{display:block;color:#91a69a;font-size:11px;margin-top:4px}.nav{background:transparent;text-align:left;color:#b7c7be;width:100%;border-radius:10px}.nav.active,.nav:hover{background:#264236;color:white}.sidefoot{margin-top:auto;color:#8ba094;font-size:12px;padding:12px}.main{padding:32px clamp(18px,4vw,54px);max-width:1600px;width:100%;margin:auto}.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:26px}.eyebrow{color:var(--green);font-size:12px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}.top h1{font-size:clamp(26px,3vw,38px);letter-spacing:-.04em;margin:5px 0}.pill{border-radius:50px;background:#e4eee9;color:var(--green);padding:9px 13px;font-size:12px}.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 5px 22px #1b35250a}.span12{grid-column:span 12}.span8{grid-column:span 8}.span6{grid-column:span 6}.span4{grid-column:span 4}.section-title{display:flex;align-items:center;justify-content:space-between;margin:0 0 17px}.section-title h2{font-size:19px;letter-spacing:-.025em;margin:0}.sub{color:var(--muted);font-size:13px}.formgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.field{display:flex;flex-direction:column;gap:6px}.field label{color:var(--muted);font-size:12px;font-weight:650}.field input,.field select,.field textarea,.inline input,.inline select{min-width:0;width:100%;border:1px solid var(--line);background:#fbfcfb;border-radius:10px;padding:11px 12px;color:var(--ink);outline:none}.field input:focus,.field select:focus{border-color:var(--green);box-shadow:0 0 0 3px #166b501c}.services{display:grid;gap:9px}.service-row{display:grid;grid-template-columns:1.5fr 1fr 1fr 1.1fr 1fr 40px;gap:8px;align-items:center}.service-row input,.service-row select{width:100%;min-width:0;padding:10px;border:1px solid var(--line);border-radius:9px;background:#fff}.service-row .calc{color:var(--green);font-weight:700;font-size:13px}.service-head{font-size:11px;color:var(--muted);padding:0 3px}.totalbar{display:flex;justify-content:space-between;align-items:center;background:#f0f6f2;border-radius:12px;padding:14px 16px;margin:14px 0}.totalbar strong{font-size:20px}.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}table{border-collapse:collapse;width:100%;font-size:13px}th{text-align:left;color:var(--muted);font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;padding:11px 9px;border-bottom:1px solid var(--line)}td{padding:12px 9px;border-bottom:1px solid #eef1ef;vertical-align:top}.tablewrap{overflow:auto} .metric{font-size:27px;font-weight:800;letter-spacing:-.04em}.metriclabel{font-size:12px;color:var(--muted)}.metriccard{grid-column:span 3}.tag{display:inline-block;border-radius:30px;padding:5px 9px;background:#e5f2eb;color:var(--green);font-size:11px}.empty{padding:30px;text-align:center;color:var(--muted)}.tabs{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:18px}.tabs button{padding:9px 13px;min-height:40px}.hidden{display:none!important}.chat{height:300px;overflow:auto;background:#f6f8f7;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px}.bubble{padding:10px 13px;border-radius:13px;background:white;max-width:85%;align-self:flex-start}.bubble.me{background:#e1eee7;align-self:flex-end}.toast{position:fixed;bottom:20px;right:20px;background:#12241d;color:#fff;padding:13px 17px;border-radius:12px;box-shadow:0 8px 28px #0003;z-index:5}.rates{max-height:420px;overflow:auto}.rate-input{width:90px;padding:8px;border:1px solid var(--line);border-radius:8px}.mobile-head{display:none}
+@media(max-width:950px){.shell{grid-template-columns:1fr}.side{position:sticky;top:0;z-index:3;flex-direction:row;overflow:auto;padding:9px;background:#12241d}.brand{display:none}.nav{white-space:nowrap;width:auto;padding:10px 12px;min-height:42px}.sidefoot{display:none}.main{padding:23px 18px}.metriccard{grid-column:span 6}.span8,.span6,.span4{grid-column:span 12}}@media(max-width:620px){.main{padding:19px 13px}.top{align-items:flex-start}.top .pill{display:none}.formgrid{grid-template-columns:repeat(2,minmax(0,1fr))}.service-row{grid-template-columns:1.2fr 1fr 1fr 40px}.service-row .service-master{grid-column:span 2}.service-row .salary{grid-column:span 1}.service-head{display:none}.metriccard{grid-column:span 6}.card{padding:16px}.hide-mobile{display:none}}
+</style></head><body><div class="shell"><aside class="side"><div class="brand">PROTECTOR<small>КАССА · ЛОКАЛЬНЫЙ УЧЁТ</small></div><button class="nav active" data-page="new">Новый заказ-наряд</button><button class="nav" data-page="waiting">Ожидают оплаты</button><button class="nav" data-page="expenses">Расходы и авансы</button><button class="nav" data-page="payroll">Ведомость ЗП</button><button class="nav" data-page="journal">Журнал операций</button><button class="nav" data-page="avito">Песочница Авито</button><button class="nav" data-page="refs">Справочники</button><div class="sidefoot">Сохраняем в SQLite мгновенно<br>Excel синхронизируется в фоне</div></aside><main class="main"><header class="top"><div><div class="eyebrow">PROTECTOR · WORKSPACE</div><h1 id="title">Новый заказ-наряд</h1><div class="sub" id="subtitle">Оформление работ и начислений мастеров</div></div><div class="pill" id="sync">● Локальная база готова</div></header><section id="page-new" class="page"><div class="grid"><article class="card span12"><div class="section-title"><h2>Данные клиента и автомобиля</h2><span class="tag">Заказ</span></div><div class="formgrid"><div class="field"><label>Дата</label><input id="o-date" type="date"></div><div class="field" style="grid-column:span 2"><label>Клиент / автомобиль</label><input id="o-client" placeholder="Ильин Михаил Александрович BMW X5"></div><div class="field"><label>Радиус</label><select id="o-radius"></select></div><div class="field"><label>Диски</label><select id="o-wheels"><option>4</option><option>3</option><option>2</option><option>1</option></select></div><div class="field" style="grid-column:span 3"><label>Статус</label><select id="o-status"><option>Оплачено сразу</option><option>Готово, ожидает выдачи и оплаты</option></select></div><div class="field" id="payment-field"><label>Способ оплаты</label><select id="o-payment"></select></div></div></article><article class="card span12"><div class="section-title"><h2>Работы в заказе</h2><button class="secondary" onclick="addService()">＋ Добавить работу</button></div><div class="service-row service-head"><span>Услуга</span><span>Приход, ₽</span><span>Мастер</span><span>ЗП, ₽</span><span>Расчёт</span><span></span></div><div class="services" id="service-list"></div><div class="totalbar"><span>Итого по заказу</span><strong id="order-total">0 ₽</strong></div><div class="actions"><button onclick="saveOrder()">Сохранить заказ</button><span class="sub">Запись в кассу не зависит от доступности Excel</span></div></article></div></section><section id="page-waiting" class="page hidden"><article class="card"><div class="section-title"><h2>Готово к выдаче</h2><span class="tag" id="wait-count">0 заказов</span></div><div class="tablewrap" id="waiting-table"></div></article></section><section id="page-expenses" class="page hidden"><div class="grid"><article class="card span6"><div class="section-title"><h2>Новый расход</h2></div><div class="formgrid"><div class="field"><label>Категория</label><select id="e-cat"><option>Хознужды</option><option>Расходники</option><option>Аренда</option><option>Прочий расход</option></select></div><div class="field"><label>Оплата</label><select id="e-pay"></select></div><div class="field"><label>Сумма, ₽</label><input id="e-amount" type="number" min="1"></div><div class="field"><label>Пояснение</label><input id="e-comment"></div></div><p><button onclick="saveExpense()">Записать расход</button></p></article><article class="card span6"><div class="section-title"><h2>Аванс мастеру</h2></div><div class="formgrid"><div class="field"><label>Мастер</label><select id="a-master"></select></div><div class="field"><label>Сумма, ₽</label><input id="a-amount" type="number" min="1"></div><div class="field"><label>Оплата</label><select id="a-pay"></select></div><div class="field"><label>Комментарий</label><input id="a-comment"></div></div><p><button onclick="saveAdvance()">Выдать аванс</button></p></article><article class="card span12"><div class="section-title"><h2>Расходы и авансы</h2></div><div class="tablewrap" id="expenses-table"></div></article></div></section><section id="page-payroll" class="page hidden"><article class="card"><div class="section-title"><h2>Начисления и выплаты мастеров</h2><select id="period" onchange="renderPayroll()"><option value="month">Текущий месяц</option><option value="prev">Прошлый месяц</option><option value="all">Весь период</option></select></div><div class="tablewrap" id="payroll-table"></div></article></section><section id="page-journal" class="page hidden"><div class="grid"><div class="card metriccard"><div class="metric" id="m-income">0 ₽</div><div class="metriclabel">Приход</div></div><div class="card metriccard"><div class="metric" id="m-expense">0 ₽</div><div class="metriclabel">Расход</div></div><div class="card metriccard"><div class="metric" id="m-debt">0 ₽</div><div class="metriclabel">Ожидает оплаты</div></div><div class="card metriccard"><div class="metric" id="m-profit">0 ₽</div><div class="metriclabel">Чистая прибыль до выплат</div></div><article class="card span12"><div class="section-title"><h2>Операции</h2><button class="secondary" onclick="refresh()">Обновить</button></div><div class="tablewrap" id="journal-table"></div></article></div></section><section id="page-avito" class="page hidden"><article class="card"><div class="section-title"><h2>Песочница Авито</h2><span class="sub">Ответ генерирует функция рабочего бота</span></div><div class="chat" id="chat"></div><div class="actions" style="margin-top:12px"><input id="chat-input" style="flex:1;min-width:180px;padding:12px;border:1px solid var(--line);border-radius:10px" placeholder="Напишите сообщение клиенту" onkeydown="if(event.key==='Enter')sendChat()"><button onclick="sendChat()">Отправить</button></div></article></section><section id="page-refs" class="page hidden"><div class="grid"><article class="card span6"><div class="section-title"><h2>Команда</h2></div><div class="field"><label>Мастера — по одному в строке</label><textarea id="ref-employees" rows="8"></textarea></div><p class="sub">Используются в работах, авансах и ведомости.</p></article><article class="card span6"><div class="section-title"><h2>Интеграции</h2></div><div class="field"><label>Путь к рабочему Excel на Яндекс Диске</label><input id="ref-excel"></div><div class="formgrid" style="margin-top:12px"><div class="field"><label>Модель NeuroZal</label><input id="ref-model"></div><div class="field"><label>API ключ NeuroZal</label><input id="ref-key" type="password"></div></div><p><button onclick="saveRefs()">Сохранить справочники</button></p></article><article class="card span12"><div class="section-title"><h2>Сдельные ставки ЗП за комплект из 4 дисков</h2></div><div class="tablewrap rates" id="rates-table"></div><p class="sub">Для работ с процентным расчётом (правка, сварка, димет, шиномонтаж) начисляется 35% от суммы услуги.</p></article></div></section></main></div><div id="toast" class="toast hidden"></div>
+<script>
+let state={},messages=[];const money=n=>new Intl.NumberFormat('ru-RU',{maximumFractionDigits:0}).format(n||0)+' ₽';const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));async function api(url,opts={}){let r=await fetch(url,{headers:{'Content-Type':'application/json'},...opts});let j=await r.json();if(!r.ok)throw Error(j.detail||'Ошибка запроса');return j}function toast(m){let t=document.querySelector('#toast');t.textContent=m;t.classList.remove('hidden');setTimeout(()=>t.classList.add('hidden'),2600)}
+const pages={new:['Новый заказ-наряд','Оформление работ и начислений мастеров'],waiting:['Ожидают оплаты','Выполненные работы · долг клиентов'],expenses:['Расходы и авансы','Кассовые расходы и взаиморасчёты'],payroll:['Ведомость ЗП мастеров','Начислено за выполненные работы за вычетом авансов'],journal:['Журнал операций','Обзор кассовых операций'],avito:['Песочница Авито','Проверка ответа рабочего бота'],refs:['Справочники','Мастера, Excel и сдельные ставки']};document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>{document.querySelectorAll('.nav').forEach(x=>x.classList.remove('active'));b.classList.add('active');document.querySelectorAll('.page').forEach(x=>x.classList.add('hidden'));document.querySelector('#page-'+b.dataset.page).classList.remove('hidden');document.querySelector('#title').textContent=pages[b.dataset.page][0];document.querySelector('#subtitle').textContent=pages[b.dataset.page][1];render()});
+function refresh(){return api('/api/bootstrap').then(x=>{state=x;fillSelects();render();let n=x.sync?.pending||0;document.querySelector('#sync').textContent=n?`● Excel: ${n} в очереди`:'● SQLite · Excel синхронизирован'})}function fillSelects(){const opt=(a,first='')=>first+a.map(x=>`<option>${esc(x)}</option>`).join('');document.querySelector('#o-radius').innerHTML=opt(['R13','R14','R15','R16','R17','R18','R19','R20','R21','R22','МОТО']);for(let id of ['o-payment','e-pay','a-pay'])document.querySelector('#'+id).innerHTML=opt(state.payments);document.querySelector('#a-master').innerHTML=opt(state.employees);document.querySelector('#o-date').value ||= new Date().toISOString().slice(0,10);document.querySelector('#ref-employees').value=state.employees.join('\n');document.querySelector('#ref-excel').value=state.excel_path;document.querySelector('#ref-model').value=state.neuro_model;document.querySelector('#ref-key').placeholder='Оставьте пустым, чтобы не менять сохранённый ключ'}
+function addService(){let row=document.createElement('div');row.className='service-row';row.innerHTML=`<select class="svc">${state.services_catalog.map(x=>`<option>${esc(x)}</option>`).join('')}</select><input class="amount" type="number" min="0" placeholder="Приход"><select class="service-master">${state.employees.map(x=>`<option>${esc(x)}</option>`).join('')}</select><input class="salary" type="number" min="0" placeholder="ЗП"><span class="calc">—</span><button class="danger" onclick="this.parentElement.remove();calcTotal()">×</button>`;row.querySelectorAll('input,select').forEach(el=>el.addEventListener('input',()=>{if(el.classList.contains('salary'))el.dataset.edited='1';calcRow(row)}));document.querySelector('#service-list').appendChild(row);calcRow(row)}function calcRow(row){let svc=row.querySelector('.svc').value,amount=+row.querySelector('.amount').value||0,r=document.querySelector('#o-radius').value,w=+document.querySelector('#o-wheels').value,rates=state.rates?.[svc],isPct=['Правка','Сварка','Димет','Шиномонтаж'].includes(svc);let rate=rates?.[r];let val=isPct?amount*.35:(rate?rate/4*w:0);let sal=row.querySelector('.salary');if(!sal.dataset.edited)sal.value=val?Math.round(val*100)/100:'';row.querySelector('.calc').textContent=isPct?'35%':rate?'Ставка '+rate:'Ручной ввод';calcTotal()}function calcTotal(){document.querySelector('#order-total').textContent=money([...document.querySelectorAll('.amount')].reduce((s,x)=>s+(+x.value||0),0))}document.querySelector('#o-radius').onchange=()=>document.querySelectorAll('.service-row').forEach(calcRow);document.querySelector('#o-wheels').onchange=()=>document.querySelectorAll('.service-row').forEach(calcRow);document.querySelector('#o-status').onchange=e=>document.querySelector('#payment-field').classList.toggle('hidden',e.target.value!=='Оплачено сразу');function servicesForm(){return [...document.querySelectorAll('.service-row')].map(r=>({name:r.querySelector('.svc').value,amount:+r.querySelector('.amount').value||0,master:r.querySelector('.service-master').value,salary:+r.querySelector('.salary').value||0})).filter(x=>x.amount>0)}async function saveOrder(){try{let s=servicesForm();if(!s.length)throw Error('Добавьте сумму хотя бы по одной работе');let r=await api('/api/orders',{method:'POST',body:JSON.stringify({date:document.querySelector('#o-date').value,client:document.querySelector('#o-client').value,radius:document.querySelector('#o-radius').value,wheels:+document.querySelector('#o-wheels').value,status:document.querySelector('#o-status').value,payment:document.querySelector('#o-payment').value,services:s})});toast('Заказ №'+r.id+' сохранён · '+money(r.total));document.querySelector('#o-client').value='';document.querySelector('#service-list').innerHTML='';calcTotal();await refresh()}catch(e){toast(e.message)}}
+function table(headers,rows){return `<table><thead><tr>${headers.map(x=>`<th>${x}</th>`).join('')}</tr></thead><tbody>${rows||'<tr><td colspan="8" class="empty">Пока нет записей</td></tr>'}</tbody></table>`}function renderWaiting(){let o=state.orders.filter(x=>x.status==='Готово, ожидает выдачи и оплаты');document.querySelector('#wait-count').textContent=o.length+' заказов';let rows=o.map(x=>{let sv=state.services.filter(s=>s.order_id===x.id),days=Math.max(0,Math.floor((Date.now()-new Date(x.date+'T00:00:00').getTime())/86400000));return `<tr><td>${esc(x.date)}</td><td><b>${esc(x.client)}</b></td><td>${esc(x.radius)} · ${x.wheels} шт.</td><td>${sv.map(s=>esc(s.name)).join(', ')}</td><td>${money(x.total)}</td><td>${days} дн.</td><td><select id="pay-${x.id}">${state.payments.map(p=>`<option>${p}</option>`).join('')}</select><button onclick="takePay(${x.id})">Принять оплату</button></td></tr>`}).join('');document.querySelector('#waiting-table').innerHTML=table(['Дата','Клиент / авто','Диски','Работы','Долг','На складе','Оплата'],rows)}async function takePay(id){try{await api('/api/orders/'+id+'/pay',{method:'POST',body:JSON.stringify({payment:document.querySelector('#pay-'+id).value})});toast('Оплата принята · ЗП повторно не начислялась');await refresh()}catch(e){toast(e.message)}}
+function renderExpenses(){document.querySelector('#expenses-table').innerHTML=table(['Дата','Категория','Комментарий / мастер','Сумма','Способ'],state.expenses.map(x=>`<tr><td>${x.date}</td><td>${esc(x.category)}</td><td>${esc((x.master?x.master+' · ':'')+x.comment)}</td><td>${money(x.amount)}</td><td>${esc(x.payment)}</td></tr>`).join(''))}async function saveExpense(){try{await api('/api/expenses',{method:'POST',body:JSON.stringify({category:document.querySelector('#e-cat').value,comment:document.querySelector('#e-comment').value,amount:+document.querySelector('#e-amount').value,payment:document.querySelector('#e-pay').value})});toast('Расход сохранён');document.querySelector('#e-amount').value='';await refresh()}catch(e){toast(e.message)}}async function saveAdvance(){try{await api('/api/payouts',{method:'POST',body:JSON.stringify({master:document.querySelector('#a-master').value,comment:document.querySelector('#a-comment').value,amount:+document.querySelector('#a-amount').value,payment:document.querySelector('#a-pay').value})});toast('Аванс отражён в расходах и взаиморасчётах');await refresh()}catch(e){toast(e.message)}}
+function renderPayroll(){let period=document.querySelector('#period').value,now=new Date(),begin=period==='prev'?new Date(now.getFullYear(),now.getMonth()-1,1):period==='month'?new Date(now.getFullYear(),now.getMonth(),1):new Date(2000,0,1),end=period==='prev'?new Date(now.getFullYear(),now.getMonth(),1):new Date(now.getFullYear(),now.getMonth()+1,1);let rows=state.employees.map(m=>{let sv=state.services.filter(s=>s.master===m&&state.orders.some(o=>o.id===s.order_id&&new Date(o.date)>=begin&&new Date(o.date)<end)),adv=state.payouts.filter(p=>p.master===m&&p.period!=='Выплата'&&new Date(p.date)>=begin&&new Date(p.date)<end).reduce((a,x)=>a+x.amount,0),paid=state.payouts.filter(p=>p.master===m&&p.period==='Выплата'&&new Date(p.date)>=begin&&new Date(p.date)<end).reduce((a,x)=>a+x.amount,0),earned=sv.reduce((a,x)=>a+x.salary,0),net=earned-adv-paid;return `<tr><td><details><summary><b>${esc(m)}</b></summary><p>${sv.map(s=>{let o=state.orders.find(x=>x.id===s.order_id);return `${esc(o?.date)} · ${esc(o?.client)} · ${esc(s.name)} — ${money(s.salary)}`}).join('<br>')||'Начислений нет'}<br>${state.payouts.filter(p=>p.master===m).map(p=>`${p.date} · ${p.period==='Выплата'?'Выплата':'Аванс'} ${money(p.amount)}`).join('<br>')}</p></details></td><td>${money(earned)}</td><td>${money(adv)}</td><td><b>${money(net)}</b></td><td><button ${net<=0?'disabled':''} onclick="closePeriod('${esc(m)}',${net})">Отметить выплату</button></td></tr>`}).join('');document.querySelector('#payroll-table').innerHTML=table(['Мастер · детализация','Начислено','Авансы за период','К выдаче','Действие'],rows)}async function closePeriod(master,amount){try{await api('/api/payouts/close',{method:'POST',body:JSON.stringify({master,amount,payment:'Наличные'})});toast('Выплата зафиксирована в истории');await refresh()}catch(e){toast(e.message)}}
+function renderJournal(){let income=state.orders.filter(o=>o.status==='Оплачено сразу').reduce((a,x)=>a+x.total,0),exp=state.expenses.reduce((a,x)=>a+x.amount,0),debt=state.orders.filter(o=>o.status!=='Оплачено сразу').reduce((a,x)=>a+x.total,0),salary=state.services.reduce((a,x)=>a+x.salary,0);document.querySelector('#m-income').textContent=money(income);document.querySelector('#m-expense').textContent=money(exp);document.querySelector('#m-debt').textContent=money(debt);document.querySelector('#m-profit').textContent=money(income-exp-salary);let rows=[...state.orders.map(o=>`<tr><td>${o.date}</td><td>Заказ-наряд</td><td>${esc(o.client)} · ${esc(o.radius)} · ${o.wheels} диска</td><td>${money(o.total)}</td><td>${esc(o.status)}</td><td><button class="danger" onclick="deleteOp('order',${o.id})">Удалить</button></td></tr>`),...state.expenses.map(e=>`<tr><td>${e.date}</td><td>Расход</td><td>${esc(e.category)} · ${esc(e.comment)}</td><td>−${money(e.amount)}</td><td>${esc(e.payment)}</td><td><button class="danger" onclick="deleteOp('expense',${e.id})">Удалить</button></td></tr>`)].join('');document.querySelector('#journal-table').innerHTML=table(['Дата','Тип','Описание','Сумма','Статус / оплата',''],rows)}async function deleteOp(k,id){if(!confirm('Удалить запись?'))return;try{await api(`/api/operations/${k}/${id}`,{method:'DELETE'});toast('Запись удалена из локального журнала');await refresh()}catch(e){toast(e.message)}}
+function renderRates(){let radii=['R13','R14','R15','R16','R17','R18','R19','R20','R21','R22','МОТО'],data=state.rates||{};document.querySelector('#rates-table').innerHTML=table(['Услуга',...radii],Object.keys(data).map((s,i)=>`<tr><td>${esc(s)}</td>${radii.map(r=>`<td><input class="rate-input" data-service="${esc(s)}" data-radius="${r}" type="number" value="${data[s][r]??''}"></td>`).join('')}</tr>`).join(''))}async function saveRefs(){try{let rates={};document.querySelectorAll('.rate-input').forEach(x=>(rates[x.dataset.service]??={})[x.dataset.radius]=x.value===''?null:+x.value);await api('/api/settings',{method:'PUT',body:JSON.stringify({excel_path:document.querySelector('#ref-excel').value,neuro_model:document.querySelector('#ref-model').value,neuro_api_key:document.querySelector('#ref-key').value,employees:document.querySelector('#ref-employees').value.split('\n').map(x=>x.trim()).filter(Boolean),rates})});toast('Справочники сохранены');await refresh()}catch(e){toast(e.message)}}function render(){renderWaiting();renderExpenses();renderPayroll();renderJournal();renderRates()}async function sendChat(){let i=document.querySelector('#chat-input'),txt=i.value.trim();if(!txt)return;messages.push({role:'user',content:txt});document.querySelector('#chat').insertAdjacentHTML('beforeend',`<div class="bubble me">${esc(txt)}</div>`);i.value='';try{let x=await api('/api/avito',{method:'POST',body:JSON.stringify({messages})});messages.push({role:'assistant',content:x.reply});document.querySelector('#chat').insertAdjacentHTML('beforeend',`<div class="bubble">${esc(x.reply)}</div>`)}catch(e){toast(e.message)}document.querySelector('#chat').scrollTop=99999}refresh().then(()=>addService());setInterval(refresh,15000);
+</script></body></html>'''

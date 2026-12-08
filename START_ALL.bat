@@ -13,8 +13,8 @@ echo   PROTECTOR Studio - Launching...
 echo ====================================
 echo.
 
-REM === 1. KASSA (Streamlit, port 8501) ===
-echo [1/2] Kassa (Streamlit)...
+REM === 1. KASSA (FastAPI + uvicorn, port 8501) ===
+echo [1/2] Kassa (FastAPI)...
 
 REM Check if port 8501 is already in use
 for /f "tokens=5" %%p in ('netstat -ano 2^>nul ^| findstr ":8501 "') do (
@@ -23,17 +23,16 @@ for /f "tokens=5" %%p in ('netstat -ano 2^>nul ^| findstr ":8501 "') do (
 )
 
 REM Prepare virtual environment for kassa
-if not exist "%VENV_K%\Scripts\activate.bat" (
+if not exist "%VENV_K%\Scripts\python.exe" (
     echo [i] Creating kassa venv...
     python -m venv "%VENV_K%"
-    call "%VENV_K%\Scripts\activate.bat"
-    pip install --upgrade pip -q
-    pip install streamlit openpyxl pandas requests -q
 )
+"%VENV_K%\Scripts\python.exe" -c "import fastapi,uvicorn" >nul 2>nul
+if errorlevel 1 "%VENV_K%\Scripts\python.exe" -m pip install -r "%KASSA%\requirements.txt"
 
-start "PROTECTOR Kassa" cmd /k "cd /d "%KASSA%" && call .venv\Scripts\activate.bat && streamlit run app.py --server.port=8501 --server.headless=true"
+start "PROTECTOR Kassa" /D "%KASSA%" "%VENV_K%\Scripts\python.exe" -m uvicorn app:app --host 127.0.0.1 --port 8501
 
-REM Wait for Streamlit to boot, then open browser
+REM Wait for FastAPI to boot, then open browser
 timeout /t 4 /nobreak >nul
 start "" http://localhost:8501
 

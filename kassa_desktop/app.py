@@ -31,7 +31,14 @@ def excel_path():
  try: root_cfg=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
  except Exception: pass
  p=c.get('excel_path') or root_cfg.get('excel_path') or c.get('excel_file') or 'sample_studio.xlsx'; q=Path(p).expanduser()
- return q if q.is_absolute() else (ROOT/q if (ROOT/q).exists() else HERE/q)
+ if q.is_absolute() and q.exists():return q
+ if not q.is_absolute():
+  candidate=ROOT/q if (ROOT/q).exists() else HERE/q
+  if candidate.exists():return candidate
+ # Legacy config may point to a Yandex Disk location not mounted on this PC.
+ # Fall back to the local workbook explicitly configured by the desktop app.
+ local=Path(c.get('excel_file') or 'sample_studio.xlsx').expanduser()
+ return local if local.is_absolute() else HERE/local
 def excel_payment(value):
  v=(value or '').strip().lower()
  return {'наличные':'наличные','карта сб':'по карте сб','по карте сб':'по карте сб','по рс':'по рс/терминал','по рс/терминал':'по рс/терминал'}.get(v,value)

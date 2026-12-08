@@ -23,7 +23,15 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from playwright.sync_api import sync_playwright, Page, BrowserContext
+
+try:  # playwright нужен только демону; Касса импортирует модуль без него
+    from playwright.sync_api import sync_playwright, Page, BrowserContext
+    _PLAYWRIGHT_OK = True
+except Exception:  # noqa: BLE001
+    sync_playwright = None
+    Page = Any  # type: ignore[assignment]
+    BrowserContext = Any  # type: ignore[assignment]
+    _PLAYWRIGHT_OK = False
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "kassa_desktop" / "config.json"
@@ -208,8 +216,16 @@ def _post_neurozal(url: str, headers: dict, payload: dict):
     return requests.post(url, headers=headers, json=payload, timeout=90)
 
 
-def call_neurozal(prompt: str, cfg: dict[str, Any]) -> str:
-    """Вызывает API Нейрозала для генерации ответа."""
+def generate_avito_reply(messages_history: list[dict], config: dict) -> str:
+    """Единая функция генерации ответа Авито-консультанта.
+
+    messages_history — список реплик диалога в хронологическом порядке:
+        [{"role": "user" | "assistant", "content": "..."}, ...]
+    config — словарь настроек (ключи neuro_api_key / neuro_base_url / neuro_model и т.п.).
+
+    Используется и демоном (avito_daemon.py), и вкладкой «Песочница Авито» в Кассе.
+    """
+    cfg = config or {}
     settings = _llm_settings(cfg)
     api_key = settings["api_key"]
     model = settings["model"]
@@ -217,13 +233,31 @@ def call_neurozal(prompt: str, cfg: dict[str, Any]) -> str:
     if not api_key:
         log.error("Neurozal API key not found in kassa_desktop/config.json or tg_bot/telegram_calc_config.json")
         return "Здравствуйте! Мы получили ваше сообщение. Менеджер ответит в ближайшее время. Спасибо за обращение!"
-    
+
+    # Нормализуем историю: только user/assistant, непустые реплики, последние 12
+    history: list[dict[str, str]] = []
+    for item in (messages_history or []):
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        content = str(item.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            history.append({"role": role, "content": content})
+    history = history[-12:]
+    if not history:
+        history = [{"role": "user", "content": "Здравствуйте"}]
+
     pricelist = sanitize_for_avito(get_pricelist())
-    system_prompt = f"""Выдавай ТОЛЬКО готовый короткий ответ клиенту на русском языке (2–4 предложения). Категорически запрещено писать рассуждения, черновики и английский текст.
+    system_prompt = f"""Выдавай ТОЛЬКО готовый ответ клиенту на русском языке (2–5 предложений). Категорически запрещено писать рассуждения, черновики и английский текст.
 Ты — менеджер студии покраски дисков PROTECTOR (Чебоксары).
 Отвечай вежливо, профессионально, кратко. Используй наш прайс-лист ниже.
 Всегда указывай цены в рублях и адрес при запросе.
-ВАЖНО: если клиент НЕ указал диаметр (радиус R) дисков или объём работ, категорически запрещено называть цену наугад. Вежливо поприветствуй клиента, уточни диаметр (R), нужен ли комплект (4 шт.) или один диск, какие работы требуются (покраска, проточка, правка, сварка) и попроси прислать фото дисков в чат для точного расчёта.
+
+СЦЕНАРИЙ КОНСУЛЬТАНТА (строго по шагам):
+1. СНАЧАЛА проверь ВСЮ историю диалога на наличие диаметра (R) — не только последнее сообщение клиента.
+2. Если диаметр (R) УЖЕ указан в любом сообщении диалога (например, клиент сначала написал «R16», а вторым сообщением спросил «Сколько стоит?») — НЕ спрашивай диаметр повторно. Сразу назови точную стоимость из прайса за комплект 4 шт., состав работ (что входит в покраску: пескоструй, обезжиривание, грунт, покраска, лак) и гарантию 2 года. В конце задай ОДИН логичный уточняющий вопрос — про проточку, керамику или фото дисков.
+3. Уточняй диаметр R ТОЛЬКО если его не было ни в одном сообщении диалога. В этом случае вежливо поприветствуй клиента, уточни диаметр (R), нужен ли комплект (4 шт.) или один диск, какие работы требуются (покраска, проточка, правка, сварка) и попроси прислать фото дисков в чат для точного расчёта. Цену наугад не называй.
+4. Если клиент просит проточку/керамику/правку/сварку — называй цены из прайса; если диаметр известен — сразу полную стоимость.
 
 {pricelist}
 
@@ -240,7 +274,8 @@ def call_neurozal(prompt: str, cfg: dict[str, Any]) -> str:
 
 Если клиент интересуется услугой, которой нет в прайсе — вежливо скажи, что уточнишь и ответишь здесь же в чате.
 """
-    
+
+    messages = [{"role": "system", "content": system_prompt}, *history]
     try:
         resp = _post_neurozal(
             f"{base_url}/chat/completions",
@@ -250,10 +285,7 @@ def call_neurozal(prompt: str, cfg: dict[str, Any]) -> str:
             },
             payload={
                 "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
+                "messages": messages,
                 "temperature": 0.7,
                 "max_tokens": 2000,
             },
@@ -269,6 +301,7 @@ def call_neurozal(prompt: str, cfg: dict[str, Any]) -> str:
     except Exception as e:
         log.error(f"Neurozal API error: {e}")
         return "Здравствуйте! Мы получили ваше сообщение. Менеджер ответит в ближайшее время. Спасибо за обращение!"
+
 
 
 def load_processed() -> dict[str, str]:
@@ -290,55 +323,85 @@ def save_processed(processed: dict[str, str]) -> None:
         log.error(f"Не удалось сохранить {PROCESSED_FILE.name}: {e}")
 
 
-_CHAT_ROW_SELECTORS = [
-    "[data-marker='messenger/chat']",
-    "[data-marker^='messenger/chat']",
-    "a[href*='messenger'][href*='chat']",
-]
+_CHAT_LINK_SELECTOR = "a[href*='/profile/messenger/channel/']"
 _PREVIEW_TIME_RE = re.compile(r"^(?:\d{1,2}:\d{2}|сегодня|вчера|пн|вт|ср|чт|пт|сб|вс|\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)$", re.I)
+_SUPPORT_CHAT_RE = re.compile(r"поддержк\w*\s+авито", re.I)
+_OWN_MARKERS = ("out", "own", "mine", "self", "sent", "outgoing")
 
 
-def find_chat_rows(page: Page, limit: int = 7) -> list:
-    """Возвращает верхние строки списка чатов (до limit штук)."""
-    for sel in _CHAT_ROW_SELECTORS:
-        try:
-            rows = page.locator(sel).all()
-        except Exception:
-            rows = []
-        if rows:
-            return rows[:limit]
-    return []
-
-
-def chat_row_info(row) -> tuple[str, str, str]:
-    """Возвращает (key, name, preview) для строки чата."""
+def find_chat_links(page: Page, limit: int = 7) -> list:
+    """Возвращает верхние ссылки на чаты из списка диалогов Авито."""
     try:
-        text = row.inner_text().strip()
+        links = page.locator(_CHAT_LINK_SELECTOR).all()
     except Exception:
-        return "", "", ""
+        links = []
+    return links[:limit]
+
+
+def chat_link_info(link) -> tuple[str, str, str]:
+    """Возвращает (key, name, preview) для ссылки на чат."""
+    try:
+        text = link.inner_text().strip()
+    except Exception:
+        text = ""
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     name = lines[0] if lines else ""
     body = [l for l in lines[1:] if not _PREVIEW_TIME_RE.match(l)]
     preview = body[-1] if body else ""
-    key = ""
-    for attr in ("data-chat-id", "data-id", "data-marker", "href"):
-        try:
-            value = row.get_attribute(attr)
-        except Exception:
-            value = None
-        if value:
-            key = f"{attr}:{value}"
-            break
-    if not key:
-        try:
-            link = row.locator("a[href]").first
-            if link.count():
-                key = f"href:{link.get_attribute('href')}"
-        except Exception:
-            pass
-    if not key:
-        key = f"name:{name}"
+    href = ""
+    try:
+        href = link.get_attribute("href") or ""
+    except Exception:
+        href = ""
+    key = f"href:{href}" if href else (f"name:{name}" if name else "")
     return key, name, preview
+
+
+def _message_role(el) -> str:
+    """Эвристика: определяет, наше сообщение ('assistant') или клиента ('user')."""
+    try:
+        attrs = " ".join(filter(None, [
+            el.get_attribute("data-marker") or "",
+            el.get_attribute("class") or "",
+            el.get_attribute("data-direction") or "",
+        ])).lower()
+    except Exception:
+        attrs = ""
+    if any(m in attrs for m in _OWN_MARKERS):
+        return "assistant"
+    try:
+        parent = el.locator("xpath=..").first
+        parent_attrs = " ".join(filter(None, [
+            parent.get_attribute("data-marker") or "",
+            parent.get_attribute("class") or "",
+        ])).lower()
+        if any(m in parent_attrs for m in _OWN_MARKERS):
+            return "assistant"
+    except Exception:
+        pass
+    return "user"
+
+
+def read_chat_history(page: Page, limit: int = 8) -> list[dict[str, str]]:
+    """Читает последние сообщения открытого диалога в хронологическом порядке.
+
+    Возвращает [{"role": "user" | "assistant", "content": str}, ...] —
+    клиентские реплики (role=user) и ответы студии (role=assistant).
+    """
+    history: list[dict[str, str]] = []
+    try:
+        messages = page.locator("[data-marker='message']").all()
+    except Exception:
+        messages = []
+    for msg in messages[-limit:]:
+        try:
+            text = msg.inner_text().strip()
+        except Exception:
+            continue
+        if not text:
+            continue
+        history.append({"role": _message_role(msg), "content": text})
+    return history
 
 
 def _preview_is_ours(preview: str) -> bool:
@@ -360,14 +423,17 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
         time.sleep(3)
 
         # Берём верхние чаты из списка и отбираем те, где последнее сообщение — не наше
-        rows = find_chat_rows(page, limit=7)
-        log.info(f"Found {len(rows)} chat rows")
+        rows = find_chat_links(page, limit=7)
+        log.info(f"Found {len(rows)} chat links")
 
         for idx, row in enumerate(rows[:5]):  # Обрабатываем до 5 чатов за раз
             try:
-                key, name, preview = chat_row_info(row)
+                key, name, preview = chat_link_info(row)
                 if not key:
                     log.info(f"Chat {idx+1}: no key (name={name!r}), skip")
+                    continue
+                if _SUPPORT_CHAT_RE.search(name or ""):
+                    log.info(f"Chat {idx+1} ({name}): техподдержка Авито, skip")
                     continue
                 if not preview:
                     log.info(f"Chat {idx+1} ({name}): empty preview, skip")
@@ -382,33 +448,26 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                 row.click()
                 time.sleep(2)
 
-                # Получаем последнее сообщение
-                messages = page.locator("[data-marker='message']").all()
-                if not messages:
+                # Читаем последние 6–8 сообщений диалога (клиент + наши ответы)
+                history = read_chat_history(page, limit=8)
+                if not history:
                     log.warning(f"Chat {idx+1}: no messages found")
                     continue
-
-                last_message = messages[-1]
-                text = last_message.inner_text().strip()
-
-                if not text:
-                    log.warning(f"Chat {idx+1}: empty message")
+                if history[-1]["role"] == "assistant":
+                    log.info(f"Chat {idx+1}: last message in dialog is ours, skip")
                     continue
 
-                log.info(f"Chat {idx+1}: Incoming message: {text[:100]}")
+                log.info(f"Chat {idx+1}: Incoming message: {history[-1]['content'][:100]}")
 
-                # Генерируем ответ через Нейрозал
-                response = sanitize_for_avito(call_neurozal(text, cfg))
+                # Генерируем ответ через Нейрозал с учётом всей цепочки диалога
+                response = sanitize_for_avito(generate_avito_reply(history, cfg))
                 log.info(f"Chat {idx+1}: Generated response: {response[:100]}")
 
-                # Вводим ответ
+                # Вводим ответ и отправляем по Enter
                 input_field = page.locator("[data-marker='reply/input']").first
                 input_field.fill(response)
                 time.sleep(1)
-
-                # Отправляем
-                send_button = page.locator("[data-marker='reply/send'], [data-marker='messenger/send']").first
-                send_button.click()
+                input_field.press("Enter")
                 time.sleep(2)
 
                 processed[key] = preview
@@ -430,6 +489,9 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
 
 def run_bot(headless: bool = False) -> None:
     """Запускает бот в persistent context."""
+    if not _PLAYWRIGHT_OK:
+        log.error("playwright не установлен. Установите: pip install playwright && playwright install chromium")
+        return
     cfg = load_config()
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     

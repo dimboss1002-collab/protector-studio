@@ -51,12 +51,10 @@ if not errorlevel 1 (
     goto :avito_done
 )
 
-if exist "%VENV%\Scripts\activate.bat" (
-    start "PROTECTOR Avito Daemon" cmd /k "call "%VENV%\Scripts\activate.bat" && cd /d "%BASE%" && python avito_daemon.py"
-) else if exist "%VENV_K%\Scripts\activate.bat" (
-    start "PROTECTOR Avito Daemon" cmd /k "cd /d "%BASE%" && call "%VENV_K%\Scripts\activate.bat" && python avito_daemon.py"
+if exist "%VENV%\Scripts\python.exe" (
+    start "PROTECTOR Avito Daemon" cmd /k ""%VENV%\Scripts\python.exe" "%BASE%avito_daemon.py""
 ) else (
-    start "PROTECTOR Avito Daemon" cmd /k "cd /d "%BASE%" && python avito_daemon.py"
+    echo [!] %VENV%\Scripts\python.exe not found - avito_daemon.py NOT started
 )
 
 :avito_done

@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import json
+import sys
 
 import pandas as pd
 import streamlit as st
@@ -747,6 +748,53 @@ def tab_settings(book: ExcelBook, catalog: dict) -> None:
         st.rerun()
 
 
+# ================================================================ UI: ПЕСОЧНИЦА АВИТО
+def _load_avito_generate():
+    """Лениво импортирует generate_avito_reply из корневого avito_daemon.py."""
+    root = str(APP_DIR.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from avito_daemon import generate_avito_reply, load_config  # noqa: PLC0415
+    return generate_avito_reply, load_config
+
+
+def tab_avito_sandbox() -> None:
+    """Песочница Авито: тестовый диалог с тем же generate_avito_reply, что и в боте."""
+    st.header("🧪 Песочница Авито")
+    st.caption(
+        "Тот же generate_avito_reply, что использует бот. Диалог хранится только в этой сессии, "
+        "браузер Авито не открывается."
+    )
+
+    if "sandbox_history" not in st.session_state:
+        st.session_state["sandbox_history"] = []
+    history: list[dict] = st.session_state["sandbox_history"]
+
+    top1, top2 = st.columns([3, 1])
+    top1.markdown(f"**Сообщений в диалоге:** {len(history)}")
+    if top2.button("🗑️ Очистить диалог", width="stretch"):
+        st.session_state["sandbox_history"] = []
+        st.rerun()
+
+    for msg in history:
+        role = "user" if msg.get("role") == "user" else "assistant"
+        with st.chat_message(role):
+            st.write(msg.get("content", ""))
+
+    prompt = st.chat_input("Сообщение клиента… (например: «Здравствуйте, сколько стоит покраска дисков R16?»)")
+    if prompt:
+        history.append({"role": "user", "content": prompt})
+        try:
+            with st.spinner("Нейрозал печатает ответ…"):
+                generate_avito_reply, load_config = _load_avito_generate()
+                reply = generate_avito_reply(history, load_config())
+        except Exception as e:  # noqa: BLE001
+            reply = f"⚠️ Ошибка генерации: {e}"
+        history.append({"role": "assistant", "content": reply})
+        st.session_state["sandbox_history"] = history
+        st.rerun()
+
+
 def main() -> None:
     st.set_page_config(page_title="PROTECTOR Kassa v2", page_icon="💰", layout="wide")
     
@@ -766,10 +814,11 @@ def main() -> None:
     st.title("💰 PROTECTOR Kassa v2")
     st.caption("Мясокомбинатский пр., 14к1 · 8 (8352) 59-07-99 · гарантия 2 года")
 
-    tab1, tab2, tab3, tab4 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
         "💰 Касса",
         "📊 Журнал и Аналитика",
         "⚙️ Справочники",
+        "🧪 Песочница Авито",
         "ℹ️ О приложении",
     ])
 
@@ -780,6 +829,8 @@ def main() -> None:
     with tab3:
         tab_settings(book, catalog)
     with tab4:
+        tab_avito_sandbox()
+    with tab5:
         st.markdown(f"""
         ## PROTECTOR Kassa v2
         

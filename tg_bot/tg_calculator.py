@@ -167,7 +167,7 @@ def load_pricelist() -> str:
 
 
 DEFAULT_BASE_URL = "https://api.neurozal.ru/v1"
-DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1017"
+DEFAULT_MODEL = "deepseek-v4.1-flash"
 # Актуальные имена моделей Нейрозала (алиасы приводятся к каноничному виду)
 MODEL_ALIASES = {
     "deepseek-v4.1-flash": DEFAULT_MODEL,
@@ -281,21 +281,8 @@ def clean_llm_text(text: str) -> str:
 
 
 def _post_llm(url: str, headers: dict, payload: dict):
-    """POST с отключённым reasoning; при 400 повторяет без этих полей."""
-    bodies = [
-        {**payload, "reasoning_effort": "none", "thinking": {"type": "disabled"},
-         "chat_template_kwargs": {"enable_thinking": False}},
-        dict(payload),
-    ]
-    resp = None
-    for body in bodies:
-        resp = requests.post(url, json=body, headers=headers, timeout=90)
-        if resp.status_code == 200:
-            return resp
-        if resp.status_code != 400:
-            break
-        print("[i] LLM: шлюз отклонил отключение reasoning, повтор без этих полей")
-    return resp
+    """Чистый POST в Нейрозал: только стандартные поля (model, messages, temperature, max_tokens)."""
+    return requests.post(url, headers=headers, json=payload, timeout=90)
 
 
 def ask_llm(user_message: str, chat_id: int) -> str:
@@ -317,6 +304,7 @@ def ask_llm(user_message: str, chat_id: int) -> str:
     system_prompt = f"""Выдавай ТОЛЬКО готовый короткий ответ клиенту на русском языке (2–4 предложения). Категорически запрещено писать рассуждения, черновики и английский текст.
 Ты — старший менеджер студии реставрации дисков и бережного шиномонтажа «PROTECTOR» (Чебоксары, Мясокомбинатский проезд, 14к1, тел. 8 (8352) 59-07-99).
 Отвечай вежливо, коротко и точно по прайсу. При необходимости уточняй детали или предлагай прислать фото дисков.
+ВАЖНО: если клиент НЕ указал диаметр (радиус R) дисков или объём работ, категорически запрещено называть цену наугад. Вежливо поприветствуй клиента, уточни диаметр (R), нужен ли комплект (4 шт.) или один диск, какие работы требуются (покраска, проточка, правка, сварка) и попроси прислать фото дисков для точного расчёта.
 
 АКТУАЛЬНЫЙ ПРАЙС:
 {pricelist}

@@ -5,7 +5,6 @@ setlocal
 
 set "BASE=%~dp0"
 set "KASSA=%BASE%kassa_desktop"
-set "BOT=%BASE%tg_bot"
 set "VENV=%BASE%.venv"
 set "VENV_K=%KASSA%\.venv"
 
@@ -14,8 +13,8 @@ echo   PROTECTOR Studio - Launching...
 echo ====================================
 echo.
 
-REM === 1. KASСА (Streamlit, port 8501) ===
-echo [1/3] Kassa (Streamlit)...
+REM === 1. KASSA (Streamlit, port 8501) ===
+echo [1/2] Kassa (Streamlit)...
 
 REM Check if port 8501 is already in use
 for /f "tokens=5" %%p in ('netstat -ano 2^>nul ^| findstr ":8501 "') do (
@@ -42,30 +41,8 @@ start "" http://localhost:8501
 echo [OK] Kassa: http://localhost:8501
 echo.
 
-REM === 2. TELEGRAM BOT (tg_calculator.py) ===
-echo [2/3] Telegram bot...
-
-REM Check if already running (more reliable via port or wmic)
-for /f "tokens=5" %%p in ('netstat -ano 2^>nul ^| findstr "ESTABLISHED" ^| findstr "api.telegram.org"') do (
-    echo [!] Telegram bot process detected. Skipping.
-    goto :tg_done
-)
-
-REM Use root venv if exists, else try system python
-if exist "%VENV%\Scripts\activate.bat" (
-    start "PROTECTOR TG Bot" cmd /k "call "%VENV%\Scripts\activate.bat" && python "%BOT%\tg_calculator.py""
-) else if exist "%VENV_K%\Scripts\activate.bat" (
-    start "PROTECTOR TG Bot" cmd /k "cd /d "%BOT%" && call "%VENV_K%\Scripts\activate.bat" && python tg_calculator.py"
-) else (
-    start "PROTECTOR TG Bot" cmd /k "cd /d "%BOT%" && python tg_calculator.py"
-)
-
-:tg_done
-echo [OK] Telegram bot started in separate window.
-echo.
-
-REM === 3. AVITO DAEMON (avito_daemon.py) ===
-echo [3/3] Avito Daemon...
+REM === 2. AVITO DAEMON (avito_daemon.py) ===
+echo [2/2] Avito Daemon...
 
 REM Check if already running
 tasklist /fi "imagename eq python.exe" /fo csv 2>nul | findstr /i "avito_daemon" >nul
@@ -90,10 +67,9 @@ echo ====================================
 echo   All services started!
 echo ====================================
 echo   Kassa:        http://localhost:8501
-echo   Telegram bot: see TG Bot window
 echo   Avito daemon: see Avito window
 echo.
-echo   Three console windows opened.
+echo   Two console windows opened.
 echo   Close them or press Ctrl+C to stop.
 echo ====================================
 echo.

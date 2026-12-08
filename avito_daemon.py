@@ -29,6 +29,7 @@ APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "kassa_desktop" / "config.json"
 PROFILE_DIR = APP_DIR / "avito_profile"
 PRICE_FILE = APP_DIR / "pricelist.txt"
+PROCESSED_FILE = APP_DIR / "processed_avito_chats.json"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -117,8 +118,8 @@ def _llm_settings(cfg: dict[str, Any]) -> dict[str, str]:
         if key not in merged and isinstance(value, str) and value.strip():
             merged[key] = (0.0, value.strip())
     model = merged.get("model", (0.0, ""))[1]
-    if model.lower() in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", ""):
-        model = "DeepSeek-V4.1-Flash-1017"
+    if not model or model.lower() in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"):
+        model = "deepseek-v4.1-flash"
     return {
         "api_key": merged.get("api_key", (0.0, ""))[1],
         "base_url": merged.get("base_url", (0.0, "https://api.neurozal.ru/v1"))[1] or "https://api.neurozal.ru/v1",
@@ -203,21 +204,8 @@ def sanitize_for_avito(text: str) -> str:
 
 
 def _post_neurozal(url: str, headers: dict, payload: dict):
-    """POST с отключённым reasoning; при 400 повторяет без этих полей."""
-    bodies = [
-        {**payload, "reasoning_effort": "none", "thinking": {"type": "disabled"},
-         "chat_template_kwargs": {"enable_thinking": False}},
-        dict(payload),
-    ]
-    resp = None
-    for body in bodies:
-        resp = requests.post(url, headers=headers, json=body, timeout=90)
-        if resp.status_code == 200:
-            return resp
-        if resp.status_code != 400:
-            break
-        log.info("Neurozal отклонил отключение reasoning (400), повтор без этих полей")
-    return resp
+    """Чистый POST в Нейрозал: только стандартные поля (model, messages, temperature, max_tokens)."""
+    return requests.post(url, headers=headers, json=payload, timeout=90)
 
 
 def call_neurozal(prompt: str, cfg: dict[str, Any]) -> str:
@@ -235,6 +223,7 @@ def call_neurozal(prompt: str, cfg: dict[str, Any]) -> str:
 Ты — менеджер студии покраски дисков PROTECTOR (Чебоксары).
 Отвечай вежливо, профессионально, кратко. Используй наш прайс-лист ниже.
 Всегда указывай цены в рублях и адрес при запросе.
+ВАЖНО: если клиент НЕ указал диаметр (радиус R) дисков или объём работ, категорически запрещено называть цену наугад. Вежливо поприветствуй клиента, уточни диаметр (R), нужен ли комплект (4 шт.) или один диск, какие работы требуются (покраска, проточка, правка, сварка) и попроси прислать фото дисков в чат для точного расчёта.
 
 {pricelist}
 
@@ -282,59 +271,161 @@ def call_neurozal(prompt: str, cfg: dict[str, Any]) -> str:
         return "Здравствуйте! Мы получили ваше сообщение. Менеджер ответит в ближайшее время. Спасибо за обращение!"
 
 
+def load_processed() -> dict[str, str]:
+    """Словарь {chat_key: текст превью последнего обработанного входящего}."""
+    if not PROCESSED_FILE.exists():
+        return {}
+    try:
+        data = json.loads(PROCESSED_FILE.read_text(encoding="utf-8"))
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except Exception as e:
+        log.warning(f"Не удалось прочитать {PROCESSED_FILE.name}: {e}")
+        return {}
+
+
+def save_processed(processed: dict[str, str]) -> None:
+    try:
+        PROCESSED_FILE.write_text(json.dumps(processed, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e:
+        log.error(f"Не удалось сохранить {PROCESSED_FILE.name}: {e}")
+
+
+_CHAT_ROW_SELECTORS = [
+    "[data-marker='messenger/chat']",
+    "[data-marker^='messenger/chat']",
+    "a[href*='messenger'][href*='chat']",
+]
+_PREVIEW_TIME_RE = re.compile(r"^(?:\d{1,2}:\d{2}|сегодня|вчера|пн|вт|ср|чт|пт|сб|вс|\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)$", re.I)
+
+
+def find_chat_rows(page: Page, limit: int = 7) -> list:
+    """Возвращает верхние строки списка чатов (до limit штук)."""
+    for sel in _CHAT_ROW_SELECTORS:
+        try:
+            rows = page.locator(sel).all()
+        except Exception:
+            rows = []
+        if rows:
+            return rows[:limit]
+    return []
+
+
+def chat_row_info(row) -> tuple[str, str, str]:
+    """Возвращает (key, name, preview) для строки чата."""
+    try:
+        text = row.inner_text().strip()
+    except Exception:
+        return "", "", ""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    name = lines[0] if lines else ""
+    body = [l for l in lines[1:] if not _PREVIEW_TIME_RE.match(l)]
+    preview = body[-1] if body else ""
+    key = ""
+    for attr in ("data-chat-id", "data-id", "data-marker", "href"):
+        try:
+            value = row.get_attribute(attr)
+        except Exception:
+            value = None
+        if value:
+            key = f"{attr}:{value}"
+            break
+    if not key:
+        try:
+            link = row.locator("a[href]").first
+            if link.count():
+                key = f"href:{link.get_attribute('href')}"
+        except Exception:
+            pass
+    if not key:
+        key = f"name:{name}"
+    return key, name, preview
+
+
+def _preview_is_ours(preview: str) -> bool:
+    return preview.lstrip().lower().startswith(("вы:", "вы :"))
+
+
 def check_messages(page: Page, cfg: dict[str, Any]) -> None:
-    """Проверяет новые сообщения и отвечает через Нейрозал."""
+    """Проверяет новые сообщения и отвечает через Нейрозал.
+
+    Состояние обработанных чатов хранится в processed_avito_chats.json
+    ({chat_key: текст превью последнего обработанного входящего}), поэтому
+    бот не отвечает повторно на одно и то же сообщение после перезапуска.
+    """
+    processed = load_processed()
+    processed_changed = False
     try:
         # Переходим в раздел сообщений
         page.goto("https://www.avito.ru/profile/messenger", wait_until="domcontentloaded", timeout=60000)
         time.sleep(3)
-        
-        # Находим непрочитанные чаты
-        unread = page.locator("[data-marker='messenger/unread-chat']").all()
-        log.info(f"Found {len(unread)} unread chats")
-        
-        for idx, chat in enumerate(unread[:5]):  # Обрабатываем до 5 чатов за раз
+
+        # Берём верхние чаты из списка и отбираем те, где последнее сообщение — не наше
+        rows = find_chat_rows(page, limit=7)
+        log.info(f"Found {len(rows)} chat rows")
+
+        for idx, row in enumerate(rows[:5]):  # Обрабатываем до 5 чатов за раз
             try:
-                chat.click()
+                key, name, preview = chat_row_info(row)
+                if not key:
+                    log.info(f"Chat {idx+1}: no key (name={name!r}), skip")
+                    continue
+                if not preview:
+                    log.info(f"Chat {idx+1} ({name}): empty preview, skip")
+                    continue
+                if _preview_is_ours(preview):
+                    log.info(f"Chat {idx+1} ({name}): last message is ours, skip")
+                    continue
+                if processed.get(key) == preview:
+                    log.info(f"Chat {idx+1} ({name}): already processed, skip")
+                    continue
+
+                row.click()
                 time.sleep(2)
-                
+
                 # Получаем последнее сообщение
-                messages = page.locator("[data-marker='messenger/message']").all()
+                messages = page.locator("[data-marker='message']").all()
                 if not messages:
                     log.warning(f"Chat {idx+1}: no messages found")
                     continue
-                
+
                 last_message = messages[-1]
                 text = last_message.inner_text().strip()
-                
+
                 if not text:
                     log.warning(f"Chat {idx+1}: empty message")
                     continue
-                
+
                 log.info(f"Chat {idx+1}: Incoming message: {text[:100]}")
-                
+
                 # Генерируем ответ через Нейрозал
                 response = sanitize_for_avito(call_neurozal(text, cfg))
                 log.info(f"Chat {idx+1}: Generated response: {response[:100]}")
-                
+
                 # Вводим ответ
-                input_field = page.locator("[data-marker='messenger/input']").first
+                input_field = page.locator("[data-marker='reply/input']").first
                 input_field.fill(response)
                 time.sleep(1)
-                
+
                 # Отправляем
-                send_button = page.locator("[data-marker='messenger/send']").first
+                send_button = page.locator("[data-marker='reply/send'], [data-marker='messenger/send']").first
                 send_button.click()
                 time.sleep(2)
-                
+
+                processed[key] = preview
+                processed_changed = True
+                save_processed(processed)
+
                 log.info(f"Chat {idx+1}: Response sent successfully")
-                
+
             except Exception as e:
                 log.error(f"Chat {idx+1}: Error processing: {e}")
                 continue
-        
+
     except Exception as e:
         log.error(f"Error checking messages: {e}")
+    finally:
+        if processed_changed:
+            save_processed(processed)
 
 
 def run_bot(headless: bool = False) -> None:

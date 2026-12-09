@@ -125,8 +125,8 @@ def _llm_settings(cfg: dict[str, Any]) -> dict[str, str]:
         value = cfg.get(name)
         if key not in merged and isinstance(value, str) and value.strip():
             merged[key] = (0.0, value.strip())
-    model = merged.get("model", (0.0, ""))[1]
-    if not model or model.lower() in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"):
+    model = merged.get("model", (0.0, ""))[1].strip().lower()
+    if not model or model in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"):
         model = "deepseek-v4.1-flash"
     return {
         "api_key": merged.get("api_key", (0.0, ""))[1],

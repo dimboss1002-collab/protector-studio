@@ -88,14 +88,21 @@ def get_pricelist() -> str:
     return ""
 
 
+def load_config() -> dict[str, Any]:
+    """Загружает config.json."""
+    if CONFIG_FILE.exists():
+        try:
+            return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
 def get_llm_credentials(config: dict[str, Any] | None = None) -> tuple[str, str, str]:
     """Получает (api_key, base_url, model) из переданного конфига или config.json."""
     cfg = dict(config or {})
     if not cfg and CONFIG_FILE.exists():
-        try:
-            cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            cfg = {}
+        cfg = load_config()
 
     api_key = (
         cfg.get("api_key")
@@ -132,7 +139,7 @@ def get_llm_credentials(config: dict[str, Any] | None = None) -> tuple[str, str,
     if not model or model.lower() in ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"):
         model = "deepseek-v4.1-flash"
 
-    return str(api_key).strip(), str(base_url).strip(), model
+    return str(api_key).strip(), str(base_url).strip().rstrip("/"), model
 
 
 def ask_brain(history: list[dict], config: dict | None = None) -> str:
@@ -191,7 +198,7 @@ def ask_brain(history: list[dict], config: dict | None = None) -> str:
                     "temperature": 0.35,
                     "max_tokens": 1000,
                 },
-                timeout=25,
+                timeout=50,
             )
             if resp.status_code == 200:
                 data = resp.json()

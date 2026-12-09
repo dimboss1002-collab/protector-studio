@@ -403,12 +403,10 @@ async function sendChat(){
  if(chatBusy)return;
  const i=document.querySelector('#chat-input'),btn=document.querySelector('#chat-send'),chat=document.querySelector('#chat'),txt=(i?.value||'').trim();
  if(!txt||!chat)return;
- const controller=new AbortController();
- let timeoutId,typing;
+ let typing;
  chatBusy=true;
  try{
-  // Bound the whole request, including reading the response body.
-  timeoutId=setTimeout(()=>controller.abort(),45000);
+  // Let the server finish SSE or return the provider's exact error.
   if(i)i.disabled=true;
   if(btn)btn.disabled=true;
   messages.push({role:'user',content:txt});
@@ -420,16 +418,15 @@ async function sendChat(){
   typing.textContent='Печатает ответ...';
   chat.appendChild(typing);
   chat.scrollTop=chat.scrollHeight||99999;
-  const x=await api('/api/avito',{method:'POST',body:JSON.stringify({messages}),signal:controller.signal});
+  const x=await api('/api/avito',{method:'POST',body:JSON.stringify({messages})});
   const rep=String((x&&(x.reply||x.response||x.answer))||'[Ошибка NeuroZal: проверьте статус ключа в кабинете или связь]');
   if(!rep.startsWith('[Ошибка'))messages.push({role:'assistant',content:rep});
   chat.insertAdjacentHTML('beforeend',`<div class="bubble">${esc(rep)}</div>`);
  }catch(e){
-  const error=e.name==='AbortError'?'Время ожидания ответа истекло. Отправьте сообщение ещё раз.':e.message;
+  const error=e.message;
   chat.insertAdjacentHTML('beforeend',`<div class="bubble">[Ошибка NeuroZal: ${esc(error)}]</div>`);
   toast(error);
  }finally{
-  clearTimeout(timeoutId);
   chatBusy=false;
   if(i)i.disabled=false;
   if(btn)btn.disabled=false;

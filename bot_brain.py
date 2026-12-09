@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
+from urllib3.exceptions import ReadTimeoutError
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
@@ -155,7 +156,8 @@ class NeuroZalError(Exception):
 def ask_brain(history: list[dict], config: dict | None = None, *, raise_errors: bool = False) -> str:
     """Отправляет запрос к NeuroZal и возвращает готовый ответ приёмщика.
 
-    - Делает до 2 попыток (таймаут 18 сек) с паузой 2 сек при сбое;
+    - Читает SSE: 15 сек на подключение, 120 сек между данными потока.
+    - Делает до 2 попыток с паузой 2 сек при сбое;
       после таймаута зависшего шлюза повторно не ждёт.
     - При неудаче возвращает пустую строку (никаких заглушек).
     - Для песочницы raise_errors=True передаёт код и текст ошибки без повтора.
@@ -200,51 +202,69 @@ def ask_brain(history: list[dict], config: dict | None = None, *, raise_errors: 
 
     for attempt in range(2):
         try:
-            resp = requests.post(
+            with requests.post(
                 f"{base_url}/chat/completions",
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": model,
-                    "messages": messages,
-                    "temperature": 0.35,
-                    "max_tokens": 1000,
-                },
-                timeout=18,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                choice = (data.get("choices") or [{}])[0]
-                message = choice.get("message") or {}
-                content = clean_llm_text(message.get("content") or "")
-                cleaned = sanitize_for_avito(content)
-                if cleaned:
-                    return cleaned
-                if raise_errors:
-                    raise NeuroZalError(502, "NeuroZal HTTP 200: нет пригодного ответа клиенту.\n" + resp.text)
-                log.warning(f"NeuroZal returned empty response on attempt {attempt + 1}")
-            else:
-                if raise_errors:
-                    raise NeuroZalError(resp.status_code, resp.text)
-                log.warning(f"NeuroZal HTTP {resp.status_code} on attempt {attempt + 1}: {resp.text[:200]}")
+                json={"model": model, "messages": messages, "stream": True},
+                timeout=(15, 120),
+                stream=True,
+            ) as resp:
+                if resp.status_code == 200:
+                    resp.encoding = "utf-8"
+                    parts: list[str] = []
+                    stream_lines: list[str] = []
+                    completed = False
+                    for line in resp.iter_lines(decode_unicode=True):
+                        if not line or line.startswith(":"):
+                            continue
+                        stream_lines.append(line)
+                        if not line.startswith("data:"):
+                            continue
+                        event = line[5:].strip()
+                        if event == "[DONE]":
+                            completed = True
+                            break
+                        data = json.loads(event)
+                        choices = data.get("choices") or []
+                        if choices:
+                            delta = choices[0].get("delta") or {}
+                            parts.append(delta.get("content") or "")
+                    if not completed:
+                        raise ValueError("NeuroZal SSE: поток завершился до data: [DONE].\n"
+                                         + "\n".join(stream_lines))
+                    content = clean_llm_text("".join(parts))
+                    cleaned = sanitize_for_avito(content)
+                    if cleaned:
+                        return cleaned
+                    if raise_errors:
+                        raise NeuroZalError(502, "NeuroZal HTTP 200: нет пригодного ответа клиенту.\n"
+                                            + "\n".join(stream_lines))
+                    log.warning(f"NeuroZal returned empty response on attempt {attempt + 1}")
+                else:
+                    if raise_errors:
+                        raise NeuroZalError(resp.status_code, resp.text)
+                    log.warning(f"NeuroZal HTTP {resp.status_code} on attempt {attempt + 1}: {resp.text[:200]}")
         except NeuroZalError:
             raise
-        except requests.exceptions.Timeout as e:
-            if raise_errors:
-                if e.response is not None:
-                    raise NeuroZalError(e.response.status_code, e.response.text) from e
-                raise NeuroZalError(504, f"Таймаут NeuroZal: HTTP-ответ не получен. {e}") from e
-            log.warning(f"NeuroZal timeout on attempt {attempt + 1}: {e}")
-            break
         except Exception as e:
+            # requests wraps a read timeout during iter_lines in ConnectionError.
+            timed_out = isinstance(e, requests.exceptions.Timeout) or (
+                isinstance(e, requests.exceptions.ConnectionError)
+                and bool(e.args) and isinstance(e.args[0], ReadTimeoutError)
+            )
             if raise_errors:
                 response = getattr(e, "response", None)
                 if response is not None:
                     raise NeuroZalError(response.status_code, response.text) from e
+                if timed_out:
+                    raise NeuroZalError(504, f"Таймаут NeuroZal: HTTP-ответ не получен полностью. {e}") from e
                 raise NeuroZalError(502, f"Ошибка запроса NeuroZal: {e}") from e
             log.warning(f"NeuroZal request error on attempt {attempt + 1}: {e}")
+            if timed_out:
+                break
 
         if attempt < 1:
             time.sleep(2)

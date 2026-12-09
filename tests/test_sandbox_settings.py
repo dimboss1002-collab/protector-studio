@@ -18,7 +18,13 @@ def response(status, text):
     result.status_code = status
     result.encoding = "utf-8"
     result._content = text.encode("utf-8")
+    result._content_consumed = True
     return result
+
+
+def stream_response(*deltas):
+    events = [json.dumps({"choices": [{"delta": delta}]}, ensure_ascii=False) for delta in deltas]
+    return response(200, "".join("data: " + event + "\n\n" for event in events) + "data: [DONE]\n\n")
 
 
 class SandboxSettingsTests(unittest.TestCase):
@@ -78,8 +84,8 @@ class SandboxSettingsTests(unittest.TestCase):
                     self.assertEqual(brain.get_llm_credentials({key: "test-key", model: "test-model"})[::2],
                                      ("test-key", "test-model"))
                     self.app.cfg_write({key: "test-key", model: "test-model"})
-                    with patch.object(brain.requests, "post", return_value=response(
-                        200, json.dumps({"choices": [{"message": {"content": "Покраска комплекта стоит 14500 рублей."}}]})
+                    with patch.object(brain.requests, "post", return_value=stream_response(
+                        {"content": "Покраска комплекта стоит 14500 рублей."}
                     )) as post:
                         status, data = self.request("POST", "/api/avito", {"messages": HISTORY})
                     self.assertEqual(status, 200)
@@ -156,12 +162,81 @@ class SandboxSettingsTests(unittest.TestCase):
             self.assertEqual(brain.ask_brain(HISTORY), "")
             post.assert_called_once()
 
+    def test_sse_joins_content_ignores_pings_and_stops_at_done(self):
+        self.save_credentials()
+        upstream = stream_response(
+            {"role": "assistant"}, {"reasoning_content": "Внутренние рассуждения"},
+            {"content": "Покраска комплекта "}, {"content": None},
+            {"content": "стоит 14500 рублей."}, {},
+        )
+        body = upstream.text.replace("\n\n", "\n\n: PING\n\nevent: message\n")
+        body += 'data: this must not be parsed after DONE\n'
+        upstream = response(200, ': PING\n\n' + body)
+        with patch.object(upstream, "close", wraps=upstream.close) as close, patch.object(
+            upstream, "iter_lines", wraps=upstream.iter_lines
+        ) as lines, patch.object(brain.requests, "post", return_value=upstream) as post:
+            status, data = self.request("POST", "/api/avito", {"messages": HISTORY})
+        self.assertEqual((status, data), (200, {"reply": "Покраска комплекта стоит 14500 рублей."}))
+        lines.assert_called_once_with(decode_unicode=True)
+        close.assert_called_once()
+        kwargs = post.call_args.kwargs
+        self.assertEqual(set(kwargs["json"]), {"model", "messages", "stream"})
+        self.assertEqual(kwargs["json"]["model"], "test-model")
+        self.assertEqual(kwargs["json"]["messages"][-1], HISTORY[-1])
+        self.assertIs(kwargs["json"]["stream"], True)
+        self.assertIs(kwargs["stream"], True)
+        self.assertEqual(kwargs["timeout"], (15, 120))
+
     def test_empty_success_response_is_502_with_provider_body(self):
         self.save_credentials()
-        with patch.object(brain.requests, "post", return_value=response(200, '{"choices": []}')):
+        body = 'data: {"choices": []}\n\ndata: [DONE]\n\n'
+        with patch.object(brain.requests, "post", return_value=response(200, body)):
             status, data = self.request("POST", "/api/avito", {"messages": HISTORY})
         self.assertEqual(status, 502)
         self.assertIn('{"choices": []}', data["detail"])
+
+    def test_unfinished_or_invalid_sse_never_returns_partial_reply(self):
+        self.save_credentials()
+        partial = 'data: {"choices": [{"delta": {"content": "Покраска стоит "}}]}\n\n'
+        for ending in ("", "data: invalid-json\n\n"):
+            with self.subTest(ending=ending), patch.object(
+                brain.requests, "post", side_effect=lambda *a, **k: response(200, partial + ending)
+            ), patch.object(brain.time, "sleep"):
+                status, data = self.request("POST", "/api/avito", {"messages": HISTORY})
+                self.assertEqual(status, 502)
+                self.assertTrue(data["detail"])
+                self.assertEqual(brain.ask_brain(HISTORY), "")
+
+    def test_stream_disconnect_and_timeout_close_response_without_partial_reply(self):
+        self.save_credentials()
+        partial = 'data: {"choices": [{"delta": {"content": "Покраска стоит "}}]}'
+
+        def interrupted(error):
+            yield ": PING"
+            yield partial
+            raise error
+
+        for error, expected_status in (
+            (requests.exceptions.ChunkedEncodingError("stream disconnected"), 502),
+            (requests.exceptions.ReadTimeout("read timed out"), 504),
+            (requests.exceptions.ConnectionError(
+                brain.ReadTimeoutError(None, "https://example.test", "read timed out")
+            ), 504),
+        ):
+            with self.subTest(error=error):
+                upstream = response(200, "")
+                with patch.object(upstream, "iter_lines", side_effect=lambda **k: interrupted(error)), patch.object(
+                    upstream, "close", wraps=upstream.close
+                ) as close, patch.object(brain.requests, "post", return_value=upstream) as post:
+                    status, data = self.request("POST", "/api/avito", {"messages": HISTORY})
+                self.assertEqual(status, expected_status)
+                self.assertIn(str(error), data["detail"])
+                post.assert_called_once()
+                close.assert_called_once()
+                with patch.object(upstream, "iter_lines", side_effect=lambda **k: interrupted(error)), patch.object(
+                    brain.requests, "post", return_value=upstream
+                ), patch.object(brain.time, "sleep"):
+                    self.assertEqual(brain.ask_brain(HISTORY), "")
 
     def test_telegram_ids_round_trip_both_files_preserving_other_settings(self):
         telegram = self.directory / "tg_bot" / "telegram_calc_config.json"

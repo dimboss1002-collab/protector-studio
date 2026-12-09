@@ -169,12 +169,6 @@ def clean_llm_text(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", t).strip()
 
 
-SAFE_REPLY = (
-    "Здравствуйте! Подскажите, пожалуйста, радиус дисков и какие работы нужны — покраска, проточка, правка или сварка. "
-    "Приезжайте на осмотр: г. Чебоксары, Мясокомбинатский проезд, 14к1, "
-    "ежедневно с 09:00 до 20:00. Или нажмите кнопку «Позвонить» в объявлении Авито."
-)
-
 # Фильтр правил Авито: телефон, мессенджеры и внешние ссылки в чат попадать не должны
 _PHONE_RE = re.compile(
     r"(?<!\d)(?:\+7|8)[\s\-()]*\d{3,4}[\s\-()]*\d{2,3}[\s\-()]*\d{2}[\s\-()]*\d{2}(?!\d)"
@@ -195,7 +189,7 @@ def sanitize_for_avito(text: str) -> str:
     """Вырезает телефоны, мессенджеры и ссылки — защита профиля от блокировки за увод сделки."""
     t = (text or "").strip()
     if not t:
-        return SAFE_REPLY
+        return ""
     t = _LINK_RE.sub(" ", t)
     t = _MESSENGER_RE.sub(" ", t)
     t = _PHONE_RE.sub(" ", t)
@@ -210,7 +204,7 @@ def sanitize_for_avito(text: str) -> str:
     t = re.sub(r"(?im)^[ \t]*(?:телефон|тел\.?|контакт\w*|whatsapp|telegram)\s*:?[ \t]*$", "", t)
     t = re.sub(r"\n{3,}", "\n\n", t).strip()
     if len(re.findall(r"[А-Яа-яЁёA-Za-z]", t)) < 10:
-        return SAFE_REPLY
+        return ""
     return t
 
 
@@ -234,8 +228,8 @@ def generate_avito_reply(messages_history: list[dict], config: dict) -> str:
     model = settings["model"]
     base_url = settings["base_url"]
     if not api_key:
-        log.error("Neurozal API key not found in kassa_desktop/config.json or tg_bot/telegram_calc_config.json")
-        return "Здравствуйте! Мы получили ваше сообщение. Менеджер ответит в ближайшее время. Спасибо за обращение!"
+        log.error("Neurozal API key not found in kassa_desktop/config.json or tg_bot/telegram_calc_config.json; skipping auto-reply")
+        return ""
 
     # Нормализуем историю: только user/assistant, непустые реплики, последние 12
     history: list[dict[str, str]] = []
@@ -297,10 +291,13 @@ def generate_avito_reply(messages_history: list[dict], config: dict) -> str:
         message = (data.get("choices") or [{}])[0].get("message") or {}
         # строго content: reasoning_content — внутренние черновики модели
         answer = clean_llm_text(message.get("content") or "")
-        return answer or "Здравствуйте! Мы получили ваше сообщение. Менеджер ответит в ближайшее время."
+        if not answer:
+            log.error("Neurozal returned empty content; skipping auto-reply")
+            return ""
+        return answer
     except Exception as e:
-        log.error(f"Neurozal API error: {e}")
-        return "Здравствуйте! Мы получили ваше сообщение. Менеджер ответит в ближайшее время. Спасибо за обращение!"
+        log.error(f"Neurozal API error; skipping auto-reply: {e}")
+        return ""
 
 
 
@@ -326,6 +323,7 @@ def save_processed(processed: dict[str, str]) -> None:
 _CHAT_LINK_SELECTOR = "a[href*='/profile/messenger/channel/']"
 _PREVIEW_TIME_RE = re.compile(r"^(?:\d{1,2}:\d{2}|сегодня|вчера|пн|вт|ср|чт|пт|сб|вс|\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)$", re.I)
 _SUPPORT_CHAT_RE = re.compile(r"поддержк\w*\s+авито", re.I)
+_OUR_LISTING_RE = re.compile(r"диск|покраск|проточк|шиномонтаж|правк|сварк|ремонт\s+литых|кол[её]с|резин|пескостру", re.I)
 _OWN_MARKERS = ("out", "own", "mine", "self", "sent", "outgoing")
 
 
@@ -355,6 +353,40 @@ def chat_link_info(link) -> tuple[str, str, str]:
         href = ""
     key = f"href:{href}" if href else (f"name:{name}" if name else "")
     return key, name, preview
+
+
+def _chat_has_our_listing(page: Page, card_text: str) -> tuple[bool, str]:
+    """Require service words in the sidebar card and attached listing header."""
+    if not _OUR_LISTING_RE.search(card_text):
+        return False, "sidebar card has no PROTECTOR service keywords"
+
+    # Collect visible attached-item header/card candidates from the open conversation.
+    # Exclude message bubbles and the left-side chat links so client text cannot satisfy this check.
+    try:
+        header_parts = page.evaluate("""() => {
+          const selectors = [
+            '[data-marker*="item-preview"]', '[data-marker*="item-info"]',
+            '[data-marker*="item-card"]', '[data-marker*="item"]',
+            '[data-marker*="listing"]', '[data-marker*="advert"]',
+            '[data-marker*="offer"]', '[data-testid*="item"]',
+            '[class*="item-preview"]', '[class*="ItemPreview"]',
+            '[class*="item-card"]', 'a[href*="/item/"]', 'a[href*="/items/"]'
+          ];
+          const nodes = new Set();
+          for (const selector of selectors) document.querySelectorAll(selector).forEach(el => nodes.add(el));
+          return [...nodes].filter(el => el.getClientRects().length &&
+            !el.closest('[data-marker="message"]') &&
+            !el.closest('a[href*="/profile/messenger/channel/"]'))
+            .map(el => (el.innerText || el.textContent || '').trim())
+            .filter(text => text && text.length < 500);
+        }""") or []
+    except Exception as exc:
+        log.debug("Could not inspect attached item header via DOM: %s", exc)
+        header_parts = []
+    header_text = " ".join(header_parts)
+    if not _OUR_LISTING_RE.search(header_text):
+        return False, "attached listing header missing or has no PROTECTOR service keywords"
+    return True, header_text[:160]
 
 
 def _message_role(el) -> str:
@@ -516,8 +548,21 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                     log.info(f"Chat {idx+1} ({name}): paused for manager handover, skip")
                     continue
 
+                try:
+                    card_text = row.inner_text().strip()
+                except Exception:
+                    card_text = ""
+                if not _OUR_LISTING_RE.search(card_text):
+                    log.info(f"Chat {idx+1} ({name}): sidebar card is not our service listing, skip")
+                    continue
+
                 row.click()
                 time.sleep(2)
+
+                is_our_listing, listing_reason = _chat_has_our_listing(page, card_text)
+                if not is_our_listing:
+                    log.info(f"Chat {idx+1} ({name}): non-studio listing, skip: {listing_reason}")
+                    continue
 
                 # Читаем последние 6–8 сообщений диалога (клиент + наши ответы)
                 history = read_chat_history(page, limit=8)
@@ -549,7 +594,14 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                 # Запрос записи передаём менеджеру уведомлением, сохраняя обычный автоответ.
                 booking_request = bool(re.search(r"запис\w*|записаться|запишите|приехать|приезжать|свободн\w* (?:время|окно)", history[-1]["content"], re.I))
                 # Генерируем ответ через Нейрозал с учётом всей цепочки диалога
-                response = sanitize_for_avito(generate_avito_reply(history, cfg))
+                generated = generate_avito_reply(history, cfg)
+                if not generated or not generated.strip():
+                    log.error(f"Chat {idx+1} ({name}): NeuroZal failed or returned empty reply; skip for human")
+                    continue
+                response = sanitize_for_avito(generated)
+                if not response or not response.strip():
+                    log.error(f"Chat {idx+1} ({name}): reply became empty after safety filtering; skip for human")
+                    continue
                 log.info(f"Chat {idx+1}: Generated response: {response[:100]}")
 
                 # Вводим ответ и отправляем по Enter

@@ -14,7 +14,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parent
 UPDATE_URL = 'https://github.com/dimboss1002-collab/protector-studio/archive/refs/heads/main.zip'
 _UPDATE_LOCK = threading.Lock()
-PROTECTED_DIRS = {'.git', '.venv', 'venv', '__pycache__', 'avito_profile', 'backups', 'data'}
+PROTECTED_DIRS = {'.git', '.venv', 'venv', '__pycache__', 'avito_profile', 'playwright', 'browser_data', 'backups', 'data'}
 PROTECTED_SUFFIXES = {'.db', '.sqlite', '.sqlite3', '.lock', '.xlsx', '.log', '.bak', '.pid'}
 REQUIRED = {'kassa_desktop/app.py', 'avito_daemon.py', 'bot_brain.py', 'pricelist.txt'}
 

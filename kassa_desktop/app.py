@@ -34,6 +34,37 @@ def cfg_write(c):
  tmp.write_text(json.dumps(c,ensure_ascii=False,indent=2),encoding='utf-8')
  tmp.replace(CFG)
 
+def telegram_config_write(c):
+ path=ROOT/'tg_bot'/'telegram_calc_config.json'
+ try:
+  telegram=json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+ except (OSError,json.JSONDecodeError):
+  telegram={}
+ if not isinstance(telegram,dict):telegram={}
+ for key in ('admin_ids','manager_ids'):
+  if key in c:telegram[key]=c[key]
+ path.parent.mkdir(parents=True,exist_ok=True)
+ tmp=path.with_suffix('.json.tmp')
+ tmp.write_text(json.dumps(telegram,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+ tmp.replace(path)
+
+
+def telegram_id_list(value):
+ if isinstance(value,str):
+  values=value.replace(';',',').replace('\n',',').split(',')
+ elif isinstance(value,(list,tuple,set)):
+  values=value
+ else:
+  raise ValueError('список Telegram ID должен быть строкой или массивом')
+ result=[]
+ for item in values:
+  text=str(item).strip()
+  if not text:continue
+  try:ident=int(text)
+  except ValueError:raise ValueError('Telegram ID должен быть числом') from None
+  if ident not in result:result.append(ident)
+ return result
+
 def excel_path():
  c=cfg_read()
  p=c.get('excel_path') or c.get('excel_file') or 'kassa_desktop/sample_studio.xlsx'
@@ -143,7 +174,11 @@ def bootstrap():
 
  masters=c.get('masters') or [x['name'] for x in cat.get('employees',[]) if x.get('active',True)] or ['Сергей Ф','Леха','Геннадий П','Рома П','Денис М','Максим М','Сергей Т','Дима Ш']
  expense_categories=c.get('expense_categories',EXPENSE_CATEGORIES)
- model=c.get('model') or c.get('neuro_model') or (c.get('ai',{}).get('providers',{}).get('neurozal',{}).get('model')) or 'deepseek-v4.1-flash'
+ ai=c.get('ai') if isinstance(c.get('ai'),dict) else {}
+ providers=ai.get('providers') if isinstance(ai.get('providers'),dict) else {}
+ neurozal=providers.get('neurozal') if isinstance(providers.get('neurozal'),dict) else {}
+ aeza=c.get('aeza_ssh') if isinstance(c.get('aeza_ssh'),dict) else {}
+ model=c.get('model') or c.get('neuro_model') or neurozal.get('model') or 'deepseek-v4.1-flash'
 
  with dbconn() as db:
   orders=[dict(x) for x in db.execute('SELECT * FROM orders ORDER BY id DESC')]
@@ -166,7 +201,12 @@ def bootstrap():
   'sync':sync,
   'excel_path':str(excel_path()),
   'neuro_model':model,
-  'model':model
+  'model':model,
+  'admin_ids':c.get('admin_ids',[]),
+  'manager_ids':c.get('manager_ids',[]),
+  'aeza_host':aeza.get('host','45.80.228.133'),
+  'aeza_user':aeza.get('username',''),
+  'aeza_key_path':aeza.get('key_path','')
  }
 
 @app.post('/api/orders')
@@ -274,7 +314,21 @@ def settings(d:dict):
   c['rates']=d['rates']
   with dbconn() as db:
    db.execute("UPDATE settings SET value=? WHERE key='rates'",(json.dumps(d['rates'],ensure_ascii=False),))
+ telegram_changed=False
+ for key in ('admin_ids','manager_ids'):
+  if key in d:
+   try:
+    c[key]=telegram_id_list(d[key])
+   except ValueError as exc:
+    raise HTTPException(400,str(exc)) from exc
+   telegram_changed=True
+ if 'aeza_ssh' in d:
+  if not isinstance(d['aeza_ssh'],dict):raise HTTPException(400,'Настройки SSH должны быть объектом')
+  current=c.get('aeza_ssh') if isinstance(c.get('aeza_ssh'),dict) else {}
+  current.update({key:str(value).strip() for key,value in d['aeza_ssh'].items() if key in ('host','username','key_path')})
+  c['aeza_ssh']=current
  cfg_write(c)
+ if telegram_changed:telegram_config_write(c)
  return {'ok':True}
 
 @app.put('/api/expense-categories')

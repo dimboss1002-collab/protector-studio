@@ -145,7 +145,8 @@ def get_llm_credentials(config: dict[str, Any] | None = None) -> tuple[str, str,
 def ask_brain(history: list[dict], config: dict | None = None) -> str:
     """Отправляет запрос к NeuroZal и возвращает готовый ответ приёмщика.
 
-    - Делает до 2 попыток (таймаут 18 сек) с паузой 2 сек при сбое.
+    - Делает до 2 попыток (таймаут 18 сек) с паузой 2 сек при сбое;
+      после таймаута зависшего шлюза повторно не ждёт.
     - При неудаче возвращает пустую строку (никаких заглушек).
     """
     api_key, base_url, model = get_llm_credentials(config)
@@ -211,6 +212,9 @@ def ask_brain(history: list[dict], config: dict | None = None) -> str:
                 log.warning(f"NeuroZal returned empty response on attempt {attempt + 1}")
             else:
                 log.warning(f"NeuroZal HTTP {resp.status_code} on attempt {attempt + 1}: {resp.text[:200]}")
+        except requests.exceptions.Timeout as e:
+            log.warning(f"NeuroZal timeout on attempt {attempt + 1}: {e}")
+            break
         except Exception as e:
             log.warning(f"NeuroZal request error on attempt {attempt + 1}: {e}")
 

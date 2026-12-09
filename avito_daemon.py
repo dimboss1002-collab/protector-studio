@@ -20,10 +20,13 @@ import sqlite3
 import sys
 import time
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from bot_brain import ask_brain, sanitize_for_avito, clean_llm_text, get_pricelist
+from pid_lock import acquire_pid_lock
 
 try:  # playwright нужен только демону; Касса импортирует модуль без него
     from playwright.sync_api import sync_playwright, Page, BrowserContext
@@ -41,12 +44,13 @@ PRICE_FILE = APP_DIR / "pricelist.txt"
 PROCESSED_FILE = APP_DIR / "processed_avito_chats.json"
 HANDOVER_FILE = APP_DIR / "handover_chats.json"
 KASSA_DB = APP_DIR / "kassa_desktop" / "kassa.db"
+PID_FILE = APP_DIR / "avito_bot.pid"
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler(APP_DIR / "avito_bot.log", encoding="utf-8"),
+        RotatingFileHandler(APP_DIR / "avito_bot.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"),
         logging.StreamHandler(sys.stdout),
     ],
 )
@@ -54,7 +58,7 @@ log = logging.getLogger("avito_bot")
 
 
 def load_config() -> dict[str, Any]:
-    """Загружает конфигурацию строго из C:\\agents\\protector-studio\\config.json."""
+    """Загружает config.json из каталога приложения."""
     if not CONFIG_FILE.exists():
         log.warning(f"Config file not found: {CONFIG_FILE}")
         return {}
@@ -94,7 +98,12 @@ _CHAT_LINK_SELECTOR = "a[href*='/profile/messenger/channel/']"
 _PREVIEW_TIME_RE = re.compile(r"^(?:\d{1,2}:\d{2}|сегодня|вчера|пн|вт|ср|чт|пт|сб|вс|\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)$", re.I)
 _SUPPORT_CHAT_RE = re.compile(r"поддержк\w*\s+авито|авито\s+поддержк\w*|команда\s+авито|клиентская\s+поддержка", re.I)
 _OUR_LISTING_RE = re.compile(r"диск|покраск|проточк|шиномонтаж|правк|сварк|ремонт\s+литых|кол[её]с|резин|пескостру", re.I)
-_OWN_MARKERS = ("out", "own", "mine", "self", "sent", "outgoing")
+_OWN_MARKERS = {"out", "own", "mine", "self", "sent", "outgoing"}
+_INCOMING_MARKERS = {"in", "incoming", "inbound", "received"}
+_PHOTO_ANNOTATION = "[Клиент приложил фото; содержимое изображения недоступно, нужна оценка мастера.]"
+_ATTACHMENT_ANNOTATION = "[Вложение]"
+_AUTH_ALERT_KEY = "auth:login-required"
+_auth_alert_active = False
 
 
 def find_chat_links(page: Page, limit: int = 7) -> list:
@@ -189,33 +198,31 @@ def _chat_has_our_listing(page: Page, card_text: str) -> tuple[bool, str]:
     return True, header_text[:160]
 
 
-def _message_role(el) -> str:
-    """Эвристика: определяет, наше сообщение ('assistant'), клиента ('user') или системное ('system')."""
+def _message_role(el) -> str | None:
+    """Только явные маркеры направления; неизвестные/системные блоки не входящие."""
+    nodes = [el]
     try:
-        attrs = " ".join(filter(None, [
-            el.get_attribute("data-marker") or "",
-            el.get_attribute("class") or "",
-            el.get_attribute("data-direction") or "",
-        ])).lower()
-    except Exception:
-        attrs = ""
-    if any(m in attrs for m in _OWN_MARKERS):
-        return "assistant"
-    try:
-        parent = el.locator("xpath=..").first
-        parent_attrs = " ".join(filter(None, [
-            parent.get_attribute("data-marker") or "",
-            parent.get_attribute("class") or "",
-        ])).lower()
-        if any(m in parent_attrs for m in _OWN_MARKERS):
-            return "assistant"
-        if "system" in parent_attrs or "service" in parent_attrs:
-            return "system"
+        nodes.append(el.locator("xpath=..").first)
     except Exception:
         pass
-    if "system" in attrs or "service" in attrs:
-        return "system"
-    return "user"
+    tokens: set[str] = set()
+    for node in nodes:
+        for attr in ("data-marker", "class", "data-direction", "data-message-direction", "data-testid"):
+            try:
+                value = node.get_attribute(attr) or ""
+            except Exception:
+                continue
+            # Split CSS camelCase and hashed class names without substring matches
+            # such as 'count' -> 'out' or 'container' -> 'in'.
+            value = re.sub(r"([a-z])([A-Z])", r"\1-\2", value)
+            tokens.update(re.findall(r"[a-z]+", value.lower()))
+    if tokens & {"system", "service", "notification"}:
+        return None
+    if tokens & _OWN_MARKERS:
+        return "assistant"
+    if tokens & _INCOMING_MARKERS:
+        return "user"
+    return None
 
 
 def read_chat_history(page: Page, limit: int = 8) -> list[dict[str, str]]:
@@ -227,15 +234,27 @@ def read_chat_history(page: Page, limit: int = 8) -> list[dict[str, str]]:
         messages = []
     selected = messages[-limit:]
     for index, msg in enumerate(selected):
+        role = _message_role(msg)
+        # Dropping only an unknown final block would expose an older incoming
+        # message as the latest and can cause an echo/repeated reply.
+        if role is None:
+            if index == len(selected) - 1:
+                return []
+            continue
         try:
             text = msg.inner_text().strip()
         except Exception:
             text = ""
-        if not text and index == len(selected) - 1 and _latest_message_has_attachment(page):
-            text = "[Вложение]"
+        attachment = _message_attachment_kind(msg)
+        if attachment == "photo":
+            annotation = _PHOTO_ANNOTATION if role == "user" else "[Фото студии]"
+            text = f"{text}\n{annotation}".strip()
+        elif attachment and not text:
+            text = _ATTACHMENT_ANNOTATION
         if not text:
+            if index == len(selected) - 1:
+                return []
             continue
-        role = _message_role(msg)
         history.append({"role": role, "content": text})
     return history
 
@@ -244,33 +263,61 @@ def _preview_is_ours(preview: str) -> bool:
     return preview.lstrip().lower().startswith(("вы:", "вы :"))
 
 
+def _message_attachment_kind(message) -> str | None:
+    """Ищет вложения сообщения, исключая аватары, эмодзи и иконки интерфейса."""
+    try:
+        return message.evaluate(r"""root => {
+            const photoSelector = [
+                '[data-marker="message/image"]', '[data-marker="message/photo"]',
+                '[data-marker="message-image"]', '[data-marker="message-photo"]',
+                '[data-marker="message/attachment/image"]',
+                '[data-marker="message/attachment/photo"]',
+                '[data-testid="message-image"]', '[data-testid="message-photo"]',
+                '[data-type="image"]', '[data-type="photo"]'
+            ].join(',');
+            const attachmentSelector = [
+                '[data-marker="message/attachment"]', '[data-marker="message/file"]',
+                '[data-marker="message-attachment"]', '[data-marker="message-file"]',
+                '[data-testid="message-attachment"]', '[data-testid="message-file"]'
+            ].join(',');
+            const excluded = el => {
+                for (let node = el; node; node = node.parentElement) {
+                    const marker = ['class', 'data-marker', 'data-testid', 'alt', 'role', 'src']
+                        .map(attr => node.getAttribute(attr) || '').join(' ');
+                    if (/avatar|emoji|emoticon|smiley|icon|аватар|эмодзи|иконк/i.test(marker)) return true;
+                    if (node === root) break;
+                }
+                return false;
+            };
+            const visible = el => el.getClientRects().length > 0 && !excluded(el);
+            const candidates = [root, ...root.querySelectorAll(photoSelector)];
+            if (candidates.some(el => el.matches(photoSelector) && visible(el))) return 'photo';
+            // Unmarked images require a visible photo-sized rectangle AND source
+            // dimensions, so a large CSS avatar/icon cannot masquerade as a photo.
+            for (const img of root.querySelectorAll('img')) {
+                if (!visible(img)) continue;
+                const box = img.getBoundingClientRect();
+                if (box.width >= 96 && box.height >= 96 &&
+                    img.naturalWidth >= 128 && img.naturalHeight >= 128 &&
+                    Math.max(box.width / box.height, box.height / box.width) <= 4 &&
+                    !/\.svg(?:[?#]|$)/i.test(img.currentSrc || img.src || '')) return 'photo';
+            }
+            if ([root, ...root.querySelectorAll(attachmentSelector)]
+                .some(el => el.matches(attachmentSelector) && visible(el))) return 'file';
+            return null;
+        }""")
+    except Exception as exc:
+        log.debug("Could not inspect message attachments: %s", exc)
+        return None
+
+
 def _latest_message_has_attachment(page: Page) -> bool:
-    """Определяет наличие вложений в последнем сообщении."""
+    """Определяет наличие реального вложения в последнем сообщении."""
     try:
         messages = page.locator("[data-marker='message']").all()
-        if not messages:
-            return False
-        latest = messages[-1]
-        for selector in (
-            "[data-marker*='image']", "[data-marker*='file']", "[data-marker*='attachment']",
-            "img", "a[href*='image']", "a[href*='file']", "[class*='attachment']",
-            "[class*='image']", "[class*='file']",
-        ):
-            try:
-                if latest.locator(selector).count() > 0:
-                    return True
-            except Exception:
-                continue
-        for attr in ("data-marker", "class", "data-type", "data-testid"):
-            try:
-                value = latest.get_attribute(attr) or ""
-            except Exception:
-                value = ""
-            if re.search(r"attach|image|photo|picture|file|изображ|фото|влож", value, re.I):
-                return True
+        return bool(messages and _message_attachment_kind(messages[-1]))
     except Exception:
-        pass
-    return False
+        return False
 
 
 def _load_handover_chats() -> dict[str, Any]:
@@ -281,7 +328,25 @@ def _load_handover_chats() -> dict[str, Any]:
         return {}
 
 
-def _record_avito_alert(chat_key: str, name: str, text: str) -> None:
+def _chat_url(chat_key: str) -> str:
+    """Нормализует ключ диалога в ссылку Авито без повторного префикса URL."""
+    messenger = "https://www.avito.ru/profile/messenger"
+    channel = chat_key.removeprefix("href:").strip()
+    if not channel or chat_key.startswith(("auth:", "name:")):
+        return messenger
+    if channel.startswith(("https://", "http://", "//")):
+        parsed = urlsplit(channel if not channel.startswith("//") else "https:" + channel)
+        if parsed.hostname not in ("avito.ru", "www.avito.ru"):
+            return messenger
+        channel = parsed.path
+    if channel.startswith("/profile/messenger"):
+        return "https://www.avito.ru" + channel
+    if re.fullmatch(r"[\w-]+", channel):
+        return messenger + "/channel/" + channel
+    return messenger
+
+
+def _record_avito_alert(chat_key: str, name: str, text: str, *, deduplicate: bool = False) -> bool:
     try:
         KASSA_DB.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(str(KASSA_DB), timeout=10) as conn:
@@ -289,7 +354,7 @@ def _record_avito_alert(chat_key: str, name: str, text: str) -> None:
                 "CREATE TABLE IF NOT EXISTS avito_alerts ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, "
                 "client_name TEXT NOT NULL DEFAULT '', message_preview TEXT NOT NULL DEFAULT '', "
-                "chat_url TEXT NOT NULL DEFAULT '', is_read INTEGER NOT NULL DEFAULT 0, chat_key TEXT DEFAULT '')"
+                "chat_url TEXT NOT NULL DEFAULT '', is_read INTEGER NOT NULL DEFAULT 0, chat_key TEXT NOT NULL DEFAULT '')"
             )
             columns = {row[1] for row in conn.execute("PRAGMA table_info(avito_alerts)")}
             for column, declaration in (
@@ -297,19 +362,22 @@ def _record_avito_alert(chat_key: str, name: str, text: str) -> None:
                 ("message_preview", "TEXT NOT NULL DEFAULT ''"),
                 ("chat_url", "TEXT NOT NULL DEFAULT ''"),
                 ("is_read", "INTEGER NOT NULL DEFAULT 0"),
-                ("chat_key", "TEXT DEFAULT ''"),
+                ("chat_key", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE avito_alerts ADD COLUMN {column} {declaration}")
-            channel = chat_key.removeprefix("href:")
-            if not channel.startswith("/"):
-                channel = "/profile/messenger/channel/" + channel
+            if deduplicate and conn.execute(
+                "SELECT 1 FROM avito_alerts WHERE chat_key=? AND is_read=0 LIMIT 1", (chat_key,)
+            ).fetchone():
+                return True
             conn.execute(
                 "INSERT INTO avito_alerts(created_at,client_name,message_preview,chat_url,is_read,chat_key) VALUES(?,?,?,?,0,?)",
-                (datetime.now().isoformat(timespec="seconds"), name, text[:500], "https://www.avito.ru" + channel, chat_key),
+                (datetime.now().isoformat(timespec="seconds"), name, text[:500], _chat_url(chat_key), chat_key),
             )
-    except sqlite3.Error as exc:
+        return True
+    except (sqlite3.Error, OSError) as exc:
         log.error("Не удалось записать событие avito_alerts: %s", exc)
+        return False
 
 
 def _pause_for_handover(chat_key: str, name: str, text: str) -> None:
@@ -321,6 +389,43 @@ def _pause_for_handover(chat_key: str, name: str, text: str) -> None:
     _record_avito_alert(chat_key, name, text)
 
 
+def _login_required(page: Page) -> bool:
+    """Проверяет перенаправление на вход или видимую форму авторизации."""
+    try:
+        path = urlsplit(page.url).path.lower()
+        if re.search(r"/(?:login|auth|signin)(?:/|$)", path):
+            return True
+        return bool(page.evaluate("""() => {
+            const selectors = [
+                '[data-marker="login-form"]', '[data-marker="login/form"]',
+                '[data-marker="auth-form"]', 'form[action*="/login"]',
+                'input[type="password"]', '[data-marker="header/login-button"]',
+                '[data-marker="login-button"]'
+            ];
+            return selectors.some(selector => [...document.querySelectorAll(selector)]
+                .some(el => el.getClientRects().length > 0));
+        }"""))
+    except Exception as exc:
+        log.debug("Could not inspect login status: %s", exc)
+        return False
+
+
+def _check_login_loss(page: Page) -> bool:
+    """Одна тревога на непрерывный разлогин, повторно после восстановления сессии."""
+    global _auth_alert_active
+    if _login_required(page):
+        if not _auth_alert_active:
+            _auth_alert_active = _record_avito_alert(
+                _AUTH_ALERT_KEY, "Авито: требуется вход",
+                "Сессия Авито завершилась. Войдите в аккаунт в браузере бота, чтобы возобновить ответы.",
+                deduplicate=True,
+            )
+            log.warning("Avito login required; replies paused until login is restored")
+        return True
+    _auth_alert_active = False
+    return False
+
+
 def check_messages(page: Page, cfg: dict[str, Any]) -> None:
     """Проверяет новые сообщения и отвечает через bot_brain.ask_brain с 4 жёсткими фильтрами."""
     processed = load_processed()
@@ -329,6 +434,8 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
         # Переходим в раздел сообщений: wait_until="domcontentloaded", timeout=90000
         page.goto("https://www.avito.ru/profile/messenger", wait_until="domcontentloaded", timeout=90000)
         time.sleep(2)
+        if _check_login_loss(page):
+            return
 
         rows = find_chat_links(page, limit=7)
         log.info(f"Found {len(rows)} chat links")
@@ -365,6 +472,8 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
 
                 row.click()
                 time.sleep(2)
+                if _check_login_loss(page):
+                    return
 
                 # ФИЛЬТР 2: Проверять отсутствие кнопки/ссылки «Купить», «Купить с доставкой»
                 # и системных плашек «можно заказать с Авито Доставкой»
@@ -402,8 +511,14 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
 
                 log.info(f"Chat {idx+1}: Incoming client message: {last_content[:100]}")
 
-                # Вложение последнего сообщения — фото/файл
-                if _latest_message_has_attachment(page):
+                has_photo = _PHOTO_ANNOTATION in last_content
+                plain_content = last_content.replace(_PHOTO_ANNOTATION, "").strip()
+                if has_photo and plain_content:
+                    _record_avito_alert(key, name, last_content)
+
+                # Фото с текстом передаём в brain с пометкой; фото без текста
+                # и отдельные файлы по-прежнему требуют оценки мастера.
+                if not plain_content or last_content == _ATTACHMENT_ANNOTATION:
                     response = "Фото получили, спасибо! Передал мастеру на оценку — скоро вернёмся с точным расчётом"
                     input_field = page.locator("[data-marker='reply/input']").first
                     input_field.fill(response)
@@ -443,7 +558,7 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                 processed[key] = preview
                 processed_changed = True
                 save_processed(processed)
-                if booking_request:
+                if booking_request and not has_photo:
                     _record_avito_alert(key, name, last_content)
 
                 log.info(f"Chat {idx+1}: Response sent successfully")
@@ -460,6 +575,20 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
 
 
 def run_bot(headless: bool = False) -> None:
+    """Запускает единственный экземпляр, удерживая ОС-блокировку до остановки."""
+    try:
+        lock = acquire_pid_lock(PID_FILE)
+    except OSError as exc:
+        log.error("Cannot acquire Avito PID lock: %s", exc)
+        return
+    if lock is None:
+        log.warning("Avito bot is already running; second instance exits")
+        return
+    with lock:
+        _run_bot(headless=headless)
+
+
+def _run_bot(headless: bool = False) -> None:
     """Запускает бот в persistent context с интервалом 12 секунд (Фильтр 4)."""
     if not _PLAYWRIGHT_OK:
         log.error("playwright не установлен. Установите: pip install playwright && playwright install chromium")
@@ -489,7 +618,7 @@ def run_bot(headless: bool = False) -> None:
             page.goto("https://www.avito.ru", wait_until="domcontentloaded", timeout=90000)
             time.sleep(3)
 
-            if "войти" in page.content().lower() or "вход" in page.url.lower():
+            if _check_login_loss(page):
                 log.warning("Not logged in. Please log in manually in the opened browser window.")
                 log.warning("The bot will wait 60 seconds for you to log in...")
                 time.sleep(60)

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import html
 import os
 import re
 import shutil
@@ -27,18 +28,21 @@ from collections import deque
 import requests
 
 PROJECT_DIR = Path(__file__).resolve().parent
-STUDIO_ROOT = PROJECT_DIR.parent  # C:\agents\protector-studio
+STUDIO_ROOT = PROJECT_DIR.parent  # корень репозитория
 GITHUB_UPDATE = "https://github.com/dimboss1002-collab/protector-avito-updates/raw/main/protector-avito.zip"
 TELEGRAM_API = "https://api.telegram.org"
 
 SERVICES = [
-    {"k": "shinomontazh", "service": "Шиномонтаж / балансировка", "base": 800, "per": 0, "units": 0},
-    {"k": "pokraska", "service": "Покраска диска", "base": 1500, "per": 100, "units": 0},
-    {"k": "pravka", "service": "Правка диска", "base": 1000, "per": 80, "units": 0},
-    {"k": "protochka", "service": "Проточка", "base": 800, "per": 60, "units": 0},
-    {"k": "remont", "service": "Ремонт шин", "base": 400, "per": 30, "units": 0},
-    {"k": "dimet", "service": "Димет / сварка", "base": 200, "per": 0, "units": 0},
+    {"k": "shinomontazh", "service": "Шиномонтаж / балансировка", "units": 0},
+    {"k": "pokraska", "service": "Покраска дисков", "units": 0},
+    {"k": "pravka", "service": "Правка диска", "units": 0},
+    {"k": "protochka", "service": "Алмазная проточка", "units": 0},
+    {"k": "remont", "service": "Ремонт шин", "units": 0},
+    {"k": "dimet", "service": "Димет / сварка", "units": 0},
+    {"k": "hanging", "service": "Вывешивание автомобиля (2 000 ₽ + шиномонтаж)", "units": 0},
 ]
+TURNING_PRICE = {13:(4000,4500),14:(4000,4500),15:(4500,5500),16:(5500,6500),17:(6000,7500),18:(6500,8500),19:(7500,9500),20:(8500,10500),21:(9500,11500),22:(10500,12500),23:(12000,13500)}
+STRAIGHTEN_PRICE = {13:700,14:800,15:900,16:1000,17:1200,18:1500,19:1700,20:2000,21:2500,22:2500,23:2500}
 SIZES = list(range(13, 24))  # R13 .. R23
 PAINT_COLORS_STANDARD = ["черный глянец", "черный сатин", "графит (мерседес)"]
 PAINT_COLORS_ORIGINAL = ["алюмохром", "австр. серебро", "кэнди", "со своим цветом"]
@@ -118,6 +122,18 @@ def md_to_html(text: str) -> str:
 
 
 def send(chat_id, token, text, buttons=None):
+    # Split the complete price on line boundaries without breaking HTML entities.
+    if len(text)>3900:
+        chunks=[];current=''
+        for line in text.splitlines(keepends=True):
+            if len(current)+len(line)>3900:
+                chunks.append(current);current=''
+            current+=line
+        if current:chunks.append(current)
+        if len(chunks)>1:
+            for index,chunk in enumerate(chunks):
+                result=send(chat_id,token,chunk,buttons if index==len(chunks)-1 else None)
+            return result
     payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
     if buttons:
         payload["reply_markup"] = {"inline_keyboard": buttons}
@@ -152,24 +168,31 @@ def fmt(price: int) -> str:
 
 # ---------------------------------------------------------------- state/calc
 STATE: dict[int, dict] = {}
-CHAT_HISTORY: dict[int, deque] = {}  # последние 6 сообщений каждого пользователя для контекста LLM
+CHAT_HISTORY: dict[int, deque] = {}  # последние 8 сообщений для контекста LLM
 
 
 def load_pricelist() -> str:
-    """Загружаем актуальный прайс из C:\\agents\\protector-studio\\pricelist.txt"""
-    pricelist_path = STUDIO_ROOT / "pricelist.txt"
-    if pricelist_path.exists():
+    """Корневой прайс; резервная копия рядом с ботом для отдельного развёртывания."""
+    for pricelist_path in (STUDIO_ROOT / 'pricelist.txt', PROJECT_DIR / 'pricelist.txt'):
         try:
-            return pricelist_path.read_text(encoding="utf-8")
-        except Exception:
+            return pricelist_path.read_text(encoding='utf-8')
+        except OSError:
             pass
-    # Fallback: упрощённый прайс
-    return """Прайс PROTECTOR (Чебоксары):
-Шиномонтаж R13-15: 450-500₽/колесо, R16-17: 500-550₽, R18+: 600-700₽
-Покраска дисков R16: 12 500₽ за комплект (4 шт), R17: 13 500₽, R18: 14 500₽ (стандартные цвета)
-Правка диска: от 1 500₽/шт, Проточка: от 800₽, Димет: от 400₽
-Телефон: 8 (8352) 59-07-99, Адрес: Мясокомбинатский пр., 14к1, Чебоксары
-"""
+    lines = ['Прайс PROTECTOR (Чебоксары)', 'Покраска, комплект 4 диска: стандарт / оригинал']
+    lines += [f'R{r}: {fmt(a)} / {fmt(b)}' for r, (a,b) in PAINT_PRICE.items()]
+    lines += ['MOTO: 8 000 / 10 000 ₽', 'Алмазная проточка, комплект 4 диска: одноширокие / разноширокие']
+    lines += [f'R{r}: {fmt(a)} / {fmt(b)}' for r, (a,b) in TURNING_PRICE.items()]
+    lines += ['Правка литых дисков, за 1 диск:']
+    lines += [f'R{r}: от {fmt(price)}' for r,price in STRAIGHTEN_PRICE.items()]
+    lines += ['Раскатка штампованных R14/R15/R16: 500 ₽', 'Шиномонтаж, за 1 колесо:']
+    lines += [f'{kind} R{radius or "любой"}: {fmt(price)}' for (kind,radius),price in SHINO_PRICE.items()]
+    lines += ['light — легковые; suv — кроссоверы; jeep — джипы; gazel — Газель/Транзит',
+              'Газель/Транзит: 4 100 ₽ за 6 колёс. Профиль <45: +150 ₽/колесо.',
+              'Ремонт шин: жгут 300 ₽; заплатка/грибок от 450 ₽; кордовая от 600 ₽; боковой порез от 800–3 000 ₽; камера 300 ₽.',
+              'Сварка (аргон): от 700 ₽. Димет — оценка после осмотра, отдельной цены в прайсе нет.',
+              'Вывешивание автомобиля на спецподставки — 2 000 ₽ + шиномонтаж по прайсу.',
+              f'Телефон: {PHONE}. Адрес: {ADDRESS}']
+    return '\n'.join(lines)
 
 
 DEFAULT_BASE_URL = "https://api.neurozal.ru/v1"
@@ -180,12 +203,11 @@ MODEL_ALIASES = {
     "deepseek-v4.1-flash-1017": DEFAULT_MODEL,
     "deepseek-v4.1-chat": "DeepSeek-V4.1-Chat",
 }
-# Порядок поиска ключа: сначала Telegram-конфиг, затем Касса (её правит интерфейс),
-# затем корневой config.json. Файлы перечитываются на каждый запрос,
+# Источники: Telegram-конфиг и корневой config.json (его правит Касса).
+# Файлы перечитываются на каждый запрос,
 # поэтому новый ключ из Кассы подхватывается без перезапуска ботов.
 LLM_CONFIG_FILES = (
     PROJECT_DIR / "telegram_calc_config.json",
-    STUDIO_ROOT / "kassa_desktop" / "config.json",
     STUDIO_ROOT / "config.json",
 )
 
@@ -226,7 +248,7 @@ def _llm_from_file(path: Path) -> dict:
 
 
 def load_llm_config() -> dict:
-    """Настройки Нейрозала: telegram_calc_config.json / kassa_desktop/config.json / config.json.
+    """Настройки Нейрозала: telegram_calc_config.json / корневой config.json.
 
     Побеждает файл, изменённый последним, — поэтому ключ, сохранённый в интерфейсе
     Кассы, сразу применяется и в Telegram-боте, и в Авито-боте (файлы читаются
@@ -288,21 +310,21 @@ def clean_llm_text(text: str) -> str:
 
 def _post_llm(url: str, headers: dict, payload: dict):
     """Чистый POST в Нейрозал: только стандартные поля (model, messages, temperature, max_tokens)."""
-    return requests.post(url, headers=headers, json=payload, timeout=90)
+    return requests.post(url, headers=headers, json=payload, timeout=50)
 
 
 def ask_llm(user_message: str, chat_id: int) -> str:
     """Запрос в LLM Нейрозала с историей и прайсом."""
     cfg = load_llm_config()
     if not cfg["api_key"] or not cfg["enabled"]:
-        print("[!] LLM: ключ Нейрозала не найден в telegram_calc_config.json / kassa_desktop/config.json / config.json")
+        print("[!] LLM: ключ Нейрозала не найден в telegram_calc_config.json / config.json")
         return ("Не могу подключиться к нейросети: не задан ключ Нейрозала. "
                 "Введите его в Кассе → Настройки → Подключения. "
                 "Пока подскажу по кнопкам меню ниже или по телефону: " + PHONE)
     
     # Загружаем историю
     if chat_id not in CHAT_HISTORY:
-        CHAT_HISTORY[chat_id] = deque(maxlen=6)
+        CHAT_HISTORY[chat_id] = deque(maxlen=8)
     history = CHAT_HISTORY[chat_id]
     
     # Системный промпт с прайсом
@@ -311,15 +333,15 @@ def ask_llm(user_message: str, chat_id: int) -> str:
 Ты — старший менеджер студии реставрации дисков и бережного шиномонтажа «PROTECTOR» (Чебоксары, Мясокомбинатский проезд, 14к1, тел. 8 (8352) 59-07-99).
 Отвечай вежливо, коротко и точно по прайсу. При необходимости уточняй детали или предлагай прислать фото дисков.
 ВАЖНО: если клиент НЕ указал диаметр (радиус R) дисков или объём работ, категорически запрещено называть цену наугад. Вежливо поприветствуй клиента, уточни диаметр (R), нужен ли комплект (4 шт.) или один диск, какие работы требуются (покраска, проточка, правка, сварка) и попроси прислать фото дисков для точного расчёта.
-АЛМАЗНАЯ ПРОТОЧКА: если клиент спрашивает цену проточки без уточнения количества, называй цену ЗА КОМПЛЕКТ из 4 дисков, в скобках указывай цену за 1 диск (например: «Проточка R17 = 7 280 ₽ за комплект 4 шт. (1 820 ₽ / диск)»).
+АЛМАЗНАЯ ПРОТОЧКА: цены за комплект из 4 дисков; R17 — 6 000 ₽ одноширокие или 7 500 ₽ разноширокие. Уточни тип комплекта, не придумывай формулы. Димет не имеет отдельной фиксированной цены в прайсе, сварка (аргон) от 700 ₽. Вывешивание автомобиля — 2 000 ₽ плюс шиномонтаж по прайсу.
 
 АКТУАЛЬНЫЙ ПРАЙС:
 {pricelist}
 
 Примеры ответов:
 - «Лада Веста R16 легковой комплексный шиномонтаж = 2 000₽ за 4 колеса (500₽/колесо)»
-- «Покраска R17 стандартный цвет = 13 500₽ за комплект (4 диска), пескоструй и подготовка включены»
-- «Правка литого диска от 1 500₽, точная цена после осмотра. Пришлите фото повреждений»
+- «Покраска R17: стандарт 14 500 ₽, оригинал 16 500 ₽ за комплект (4 диска), пескоструй и подготовка включены»
+- «Правка литого диска R17 от 1 200 ₽ за диск, точная цена после осмотра. Пришлите фото повреждений»
 """
     
     # Собираем сообщения
@@ -328,43 +350,40 @@ def ask_llm(user_message: str, chat_id: int) -> str:
         messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": user_message})
     
-    try:
-        url = cfg["base_url"].rstrip("/") + "/chat/completions"
-        headers = {"Authorization": f"Bearer {cfg['api_key']}", "Content-Type": "application/json"}
-        payload = {
-            "model": cfg["model"],
-            "messages": messages,
-            "temperature": 0.3,
-            "max_tokens": 2000,
-        }
-        resp = _post_llm(url, headers, payload)
-        if resp.status_code != 200:
-            print(f"[!] LLM HTTP {resp.status_code}: {resp.text[:300]}")
-        resp.raise_for_status()
-        data = resp.json()
-        message = (data.get("choices") or [{}])[0].get("message") or {}
-        # строго content: reasoning_content — внутренние черновики модели
-        answer = clean_llm_text(message.get("content") or "")
-        if not answer:
-            raise ValueError("пустой ответ модели")
-        
-        # Сохраняем в историю
-        history.append(("user", user_message))
-        history.append(("assistant", answer))
-        return answer
-    
-    except Exception as e:
-        print(f"[!] LLM error: {e}")
-        return ("Извините, не удалось получить ответ от нейросети. "
-                "Воспользуйтесь кнопками меню ниже или позвоните: " + PHONE)
+    url = cfg['base_url'].rstrip('/') + '/chat/completions'
+    headers = {'Authorization': f"Bearer {cfg['api_key']}", 'Content-Type': 'application/json'}
+    payload = {'model': cfg['model'], 'messages': messages, 'temperature': 0.35, 'max_tokens': 1000}
+    for attempt in range(2):
+        try:
+            resp = _post_llm(url, headers, payload)
+            resp.raise_for_status()
+            data = resp.json()
+            message = (data.get('choices') or [{}])[0].get('message') or {}
+            answer = clean_llm_text(message.get('content') or '')
+            if not answer:
+                raise ValueError('пустой ответ модели')
+            history.append(('user', user_message))
+            history.append(('assistant', answer))
+            return answer
+        except Exception as exc:
+            print(f'[!] LLM attempt {attempt+1}/2 failed: {type(exc).__name__}')
+            if attempt == 0:
+                time.sleep(2)
+    return ''
 
 
 
 def calc_price(service: dict, size: int | None, color: str | None = None, count: int | None = None) -> int:
-    price = service["base"] + ((size or 0) * service["per"])
-    if count:
-        price *= count
-    return price
+    key = service['k']
+    if key == 'pokraska' and size in PAINT_PRICE:
+        return PAINT_PRICE[size][1 if color in PAINT_COLORS_ORIGINAL else 0]
+    if key == 'protochka' and size in TURNING_PRICE:
+        return TURNING_PRICE[size][0]
+    if key == 'pravka' and size in STRAIGHTEN_PRICE:
+        return STRAIGHTEN_PRICE[size] * (count or 1)
+    if key == 'hanging':
+        return 2000
+    raise ValueError('Для этой услуги требуется уточнение, используйте прайс')
 
 
 def quote_text(state: dict) -> str:
@@ -420,15 +439,19 @@ def quote_text(state: dict) -> str:
                 lines.append(f"Цвет: {color or 'свой'}")
                 lines.append("")
                 lines.append(f"💰 <b>{fmt(price)}</b>")
-        elif sv["k"] == "protochka":
-            per_disk = calc_price(sv, size, color)
-            price = per_disk * 4
-            lines.append("")
-            lines.append(f"💰 <b>{fmt(price)} за комплект 4 шт. ({fmt(per_disk)} / диск)</b>")
-        else:
-            price = calc_price(sv, size, color)
-            lines.append("")
-            lines.append(f"💰 <b>{fmt(price)}</b>")
+        elif sv['k'] == 'protochka':
+            one, mixed = TURNING_PRICE[size]
+            lines += ['', f'💰 Одноширокие: <b>{fmt(one)}</b>; разноширокие: <b>{fmt(mixed)}</b> за комплект 4 диска.']
+        elif sv['k'] == 'pravka':
+            lines += ['', f'💰 Литой диск: <b>от {fmt(STRAIGHTEN_PRICE[size])} за 1 диск</b>.']
+            if size in (14,15,16):
+                lines.append('Раскатка штампованного: 500 ₽ за 1 диск.')
+        elif sv['k'] == 'remont':
+            lines += ['', 'Жгут: 300 ₽; заплатка/грибок: от 450 ₽; кордовая заплатка: от 600 ₽; боковой порез: от 800–3 000 ₽; камера: 300 ₽.']
+        elif sv['k'] == 'dimet':
+            lines += ['', 'Сварка (аргон): от 700 ₽. Димет — цена после осмотра.']
+        elif sv['k'] == 'hanging':
+            lines += ['', 'Вывешивание автомобиля на спецподставки: <b>2 000 ₽ + шиномонтаж по прайсу</b>.']
         lines.append("")
         lines.append("🚗 Точная цена после осмотра.")
         lines.append(f"📞 {PHONE}\n📍 {ADDRESS}")
@@ -501,6 +524,8 @@ def handle_message(token: str, chat_id: int, text: str) -> None:
         # Показываем «печатает» пока ждём ответа
         api("sendChatAction", token, chat_id=chat_id, action="typing")
         answer = ask_llm(text, chat_id)
+        if not answer:
+            return
         # Добавляем кнопки меню под ответ
         buttons = [[{"text": "📋 Меню услуг", "callback_data": "restart"}]]
         send(chat_id, token, md_to_html(answer), buttons)
@@ -514,6 +539,9 @@ def start_service(token: str, chat_id: int) -> None:
     sv = SERVICES[st["sv"]]
     if sv["k"] == "shinomontazh":
         ask_car_type(token, chat_id)
+    elif sv['k'] in ('hanging', 'remont', 'dimet'):
+        st.pop('size', None)
+        send(chat_id, token, quote_text(st))
     elif sv["units"]:
         buttons = keyboard([(f"{n} колеса", f"cnt:{n}") for n in (2, 4)] + [("1 колесо", "cnt:1")], width=2)
         send(chat_id, token, f"Сколько колёс? ({sv['service']})", buttons)
@@ -619,7 +647,7 @@ def _route_callback(token: str, chat_id: int, data: str) -> None:
 
 
 def build_price_text() -> str:
-    return "\n".join([f"• {sv['service']} — от {sv['base']:,} ₽".replace(",", " ") for sv in SERVICES])
+    return html.escape(load_pricelist())
 
 
 # ------------------------------------------------------------------- main

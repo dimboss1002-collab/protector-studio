@@ -18,19 +18,8 @@ DEFAULT_DB_PATH = PROJECT_DIR / "protector.db"
 
 
 def _default_excel_path() -> str:
-    """Ищем Яндекс Диск в типовых местах, иначе предлагаем стандартный путь."""
-    home = Path.home()
-    candidates = [
-        home / "YandexDisk" / "PROTECTOR" / "protector_studio.xlsx",
-        home / "ЯндексДиск" / "PROTECTOR" / "protector_studio.xlsx",
-        home / "Yandex.Disk" / "PROTECTOR" / "protector_studio.xlsx",
-        Path("C:/YandexDisk/PROTECTOR/protector_studio.xlsx"),
-        Path("D:/YandexDisk/PROTECTOR/protector_studio.xlsx"),
-    ]
-    for candidate in candidates:
-        if candidate.parent.exists():
-            return str(candidate)
-    return str(candidates[0])
+    """Переносимый путь относительно каталога корневого config.json."""
+    return "kassa_desktop/sample_studio.xlsx"
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -66,7 +55,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "excel_path": _default_excel_path(),
     "excel": {
-        "backup_dir": str(PROJECT_DIR / "backups"),
+        "backup_dir": "backups",
         "backup_keep": 40,
     },
     "telegram": {
@@ -172,7 +161,8 @@ class ConfigManager:
     @property
     def excel_path(self) -> Path:
         raw = os.environ.get("PROTECTOR_EXCEL_PATH") or self.get("excel_path")
-        return Path(str(raw)).expanduser()
+        value = Path(str(raw)).expanduser()
+        return value if value.is_absolute() else self.path.parent / value
 
     @property
     def db_path(self) -> Path:
@@ -182,7 +172,8 @@ class ConfigManager:
     @property
     def backup_dir(self) -> Path:
         raw = self.get("excel.backup_dir")
-        return Path(str(raw)).expanduser()
+        value = Path(str(raw)).expanduser()
+        return value if value.is_absolute() else self.path.parent / value
 
     @property
     def backup_keep(self) -> int:

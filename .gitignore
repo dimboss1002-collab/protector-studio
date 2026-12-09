@@ -17,6 +17,8 @@ kassa_desktop/sample_studio.xlsx
 *.xlsx
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 *.sqlite
 
 # ==== Виртуальные окружения и кэш Python ====
@@ -29,6 +31,10 @@ __pycache__/
 
 # ==== Логи, блокировки, служебные файлы ====
 *.log
+*.log.[0-9]*
+*.pid
+processed_avito_chats.json
+handover_chats.json
 *.bak
 *.lock
 .update_pending.json

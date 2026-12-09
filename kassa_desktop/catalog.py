@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 APP_DIR = Path(__file__).resolve().parent
-CONFIG_FILE = APP_DIR / "config.json"
+CONFIG_FILE = APP_DIR.parent / "config.json"
 
 LOCK = threading.RLock()
 

@@ -7,9 +7,9 @@
 Функции:
  1. Запуск в persistent браузере (папка avito_profile)
  2. Автоматическая авторизация при первом запуске
- 3. Мониторинг новых сообщений каждые 60 секунд
- 4. Генерация ответов через Нейрозал по прайсу и инструкции
- 5. Отправка уведомлений в Telegram при разлогине
+ 3. Мониторинг новых сообщений с интервалом 12 секунд
+ 4. Генерация ответов через Нейрозал (bot_brain.ask_brain) по актуальному прайсу
+ 5. Жёсткие фильтры защиты от чужих объявлений, поддержки и системных блоков
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import requests
+from bot_brain import ask_brain, sanitize_for_avito, clean_llm_text, get_pricelist
 
 try:  # playwright нужен только демону; Касса импортирует модуль без него
     from playwright.sync_api import sync_playwright, Page, BrowserContext
@@ -35,7 +35,7 @@ except Exception:  # noqa: BLE001
     _PLAYWRIGHT_OK = False
 
 APP_DIR = Path(__file__).resolve().parent
-CONFIG_FILE = APP_DIR / "kassa_desktop" / "config.json"
+CONFIG_FILE = APP_DIR / "config.json"
 PROFILE_DIR = APP_DIR / "avito_profile"
 PRICE_FILE = APP_DIR / "pricelist.txt"
 PROCESSED_FILE = APP_DIR / "processed_avito_chats.json"
@@ -48,13 +48,13 @@ logging.basicConfig(
     handlers=[
         logging.FileHandler(APP_DIR / "avito_bot.log", encoding="utf-8"),
         logging.StreamHandler(sys.stdout),
-    ]
+    ],
 )
 log = logging.getLogger("avito_bot")
 
 
 def load_config() -> dict[str, Any]:
-    """Загружает конфигурацию из config.json."""
+    """Загружает конфигурацию строго из C:\\agents\\protector-studio\\config.json."""
     if not CONFIG_FILE.exists():
         log.warning(f"Config file not found: {CONFIG_FILE}")
         return {}
@@ -65,240 +65,10 @@ def load_config() -> dict[str, Any]:
         return {}
 
 
-def get_pricelist() -> str:
-    """Возвращает прайс-лист для контекста LLM."""
-    if PRICE_FILE.exists():
-        return PRICE_FILE.read_text(encoding="utf-8")
-    return """
-Прайс студии PROTECTOR (Чебоксары):
-- Покраска дисков R13-15: от 2500 ₽/шт
-- Покраска дисков R16-17: от 3000 ₽/шт
-- Покраска дисков R18+: от 3500 ₽/шт
-- Пескоструй/подготовка: от 500 ₽/шт
-- Проточка дисков: от 800 ₽/шт
-- Правка литых дисков: от 1500 ₽/шт
-- Сварка: от 1000 ₽/шт
-- Шиномонтаж R13-15: от 150 ₽/колесо
-- Шиномонтаж R16-18: от 200 ₽/колесо
-- Шиномонтаж R19+: от 250 ₽/колесо
-
-Адрес: г. Чебоксары, Мясокомбинатский проезд, 14к1 (ежедневно 09:00–20:00)
-Гарантия: 2 года
-"""
-
-
-def _llm_settings(cfg: dict[str, Any]) -> dict[str, str]:
-    """Ключ/URL/модель Нейрозала: kassa_desktop/config.json -> tg_bot/telegram_calc_config.json -> config.json.
-
-    Файлы перечитываются на каждый запрос, поэтому новый ключ из интерфейса
-    Кассы подхватывается сразу — без перезапуска Авито- и Telegram-бота.
-    """
-    merged: dict[str, tuple[float, str]] = {}
-    for path in (
-        CONFIG_FILE,
-        APP_DIR / "tg_bot" / "telegram_calc_config.json",
-        APP_DIR / "config.json",
-    ):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-            mtime = path.stat().st_mtime
-        except (OSError, ValueError):
-            continue
-        found: dict[str, str] = {}
-        for key, names in (
-            ("api_key", ("neuro_api_key", "llm_api_key", "neurozal_api_key")),
-            ("base_url", ("neuro_base_url", "llm_base_url", "neurozal_base_url")),
-            ("model", ("neuro_model", "llm_model", "neurozal_model")),
-        ):
-            for name in names:
-                value = data.get(name)
-                if key not in found and isinstance(value, str) and value.strip():
-                    found[key] = value.strip()
-        ai = data.get("ai") if isinstance(data.get("ai"), dict) else {}
-        provider = (ai.get("providers") or {}).get("neurozal") or {}
-        for key, name in (("api_key", "api_key"), ("base_url", "base_url"), ("model", "model")):
-            value = provider.get(name) if isinstance(provider, dict) else None
-            if key not in found and isinstance(value, str) and value.strip():
-                found[key] = value.strip()
-        # Побеждает файл, изменённый последним (ключ из интерфейса Кассы — сразу в работу)
-        for key, value in found.items():
-            if key not in merged or mtime > merged[key][0]:
-                merged[key] = (mtime, value)
-    for key, name in (("api_key", "neuro_api_key"), ("base_url", "neuro_base_url"), ("model", "neuro_model")):
-        value = cfg.get(name)
-        if key not in merged and isinstance(value, str) and value.strip():
-            merged[key] = (0.0, value.strip())
-    model = merged.get("model", (0.0, ""))[1].strip().lower()
-    if not model or model in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"):
-        model = "deepseek-v4.1-flash"
-    return {
-        "api_key": merged.get("api_key", (0.0, ""))[1],
-        "base_url": merged.get("base_url", (0.0, "https://api.neurozal.ru/v1"))[1] or "https://api.neurozal.ru/v1",
-        "model": model,
-    }
-
-
-_RU_RE = re.compile(r"[А-Яа-яЁё]")
-_LAT_RE = re.compile(r"[A-Za-z]")
-_MARK_RE = re.compile(
-    r"(?:let'?s\s+craft|final\s+answer|draft(?:\s+answer)?|answer\s*:|готовый\s+ответ|ответ\s+клиенту)\s*[:\-—]",
-    re.I,
-)
-
-
-def clean_llm_text(text: str) -> str:
-    """Убирает reasoning-теги и англоязычные черновики, оставляя только ответ на русском."""
-    t = (text or "").strip()
-    if not t:
-        return ""
-    t = re.sub(r"<\s*/?\s*(?:think|thinking|reasoning)\b[^>]*>", " ", t, flags=re.I)
-    t = re.sub(r"<\s*(?:think|thinking|reasoning)\b[^>]*>.*$", " ", t, flags=re.I | re.S)
-    marks = list(_MARK_RE.finditer(t))
-    if marks:
-        t = t[marks[-1].end():]
-    t = t.lstrip(" \n:—-\"«'")
-    if _RU_RE.search(t) and _LAT_RE.search(t):
-        for i, ch in enumerate(t):
-            if _RU_RE.match(ch) and (i == 0 or t[i - 1] in " \n.!?:;—-»\"'("):
-                head, tail = t[:i], t[i:]
-                if len(_RU_RE.findall(head)) <= len(_LAT_RE.findall(head)) // 4 \
-                        and len(_RU_RE.findall(tail)) >= 2 * len(_LAT_RE.findall(tail)):
-                    t = tail
-                    break
-    t = re.sub(r"[ \t]{2,}", " ", t)
-    return re.sub(r"\n{3,}", "\n\n", t).strip()
-
-
-# Фильтр правил Авито: телефон, мессенджеры и внешние ссылки в чат попадать не должны
-_PHONE_RE = re.compile(
-    r"(?<!\d)(?:\+7|8)[\s\-()]*\d{3,4}[\s\-()]*\d{2,3}[\s\-()]*\d{2}[\s\-()]*\d{2}(?!\d)"
-    r"|(?<!\d)\d{10,11}(?!\d)"
-)
-_MESSENGER_RE = re.compile(
-    r"\b(?:telegram\w*|телеграм\w*|whats?\s?app\w*|ватсап\w*|вотсап\w*|whatsapp\w*"
-    r"|viber|вайбер\w*|skype|скайп\w*|tg|вк|vk|вконтакте)\b",
-    re.I,
-)
-_LINK_RE = re.compile(
-    r"(?:https?://|www\.)\S+|\b(?:wa\.me|t\.me|vk\.me|telegram\.me|api\.whatsapp\.com)\S*",
-    re.I,
-)
-
-
-def sanitize_for_avito(text: str) -> str:
-    """Вырезает телефоны, мессенджеры и ссылки — защита профиля от блокировки за увод сделки."""
-    t = (text or "").strip()
-    if not t:
-        return ""
-    t = _LINK_RE.sub(" ", t)
-    t = _MESSENGER_RE.sub(" ", t)
-    t = _PHONE_RE.sub(" ", t)
-    # чистим следы вырезания: пустые скобки, висящая пунктуация, лишние пробелы
-    t = re.sub(r"\(\s*\)|\[\s*\]", " ", t)
-    t = re.sub(r"[ \t]{2,}", " ", t)
-    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
-    t = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", t)
-    t = re.sub(r"[—–-]\s*(?=[.!?]|$)", "", t)
-    t = re.sub(r"\n{3,}", "\n\n", t).strip(" ,;:-—\n")
-    # убираем строки-подписи без значения, оставшиеся после вырезания номера
-    t = re.sub(r"(?im)^[ \t]*(?:телефон|тел\.?|контакт\w*|whatsapp|telegram)\s*:?[ \t]*$", "", t)
-    t = re.sub(r"\n{3,}", "\n\n", t).strip()
-    if len(re.findall(r"[А-Яа-яЁёA-Za-z]", t)) < 10:
-        return ""
-    return t
-
-
-def _post_neurozal(url: str, headers: dict, payload: dict):
-    """Чистый POST в Нейрозал: только стандартные поля (model, messages, temperature, max_tokens)."""
-    return requests.post(url, headers=headers, json=payload, timeout=90)
-
-
-def generate_avito_reply(messages_history: list[dict], config: dict) -> str:
-    """Единая функция генерации ответа Авито-консультанта.
-
-    messages_history — список реплик диалога в хронологическом порядке:
-        [{"role": "user" | "assistant", "content": "..."}, ...]
-    config — словарь настроек (ключи neuro_api_key / neuro_base_url / neuro_model и т.п.).
-
-    Используется и демоном (avito_daemon.py), и вкладкой «Песочница Авито» в Кассе.
-    """
-    cfg = config or {}
-    settings = _llm_settings(cfg)
-    api_key = settings["api_key"]
-    model = settings["model"]
-    base_url = settings["base_url"]
-    if not api_key:
-        log.error("Neurozal API key not found in kassa_desktop/config.json or tg_bot/telegram_calc_config.json; skipping auto-reply")
-        return ""
-
-    # Нормализуем историю: только user/assistant, непустые реплики, последние 12
-    history: list[dict[str, str]] = []
-    for item in (messages_history or []):
-        if not isinstance(item, dict):
-            continue
-        role = str(item.get("role") or "").strip().lower()
-        content = str(item.get("content") or "").strip()
-        if role in ("user", "assistant") and content:
-            history.append({"role": role, "content": content})
-    history = history[-12:]
-    if not history:
-        history = [{"role": "user", "content": "Здравствуйте"}]
-
-    pricelist = sanitize_for_avito(get_pricelist())
-    system_prompt = f"""Выдавай ТОЛЬКО готовый ответ клиенту на русском языке (2–5 предложений). Категорически запрещено писать рассуждения, черновики и английский текст.
-Ты — менеджер студии покраски дисков PROTECTOR (Чебоксары).
-Отвечай вежливо, профессионально, кратко. Используй наш прайс-лист ниже.
-Всегда указывай цены в рублях и адрес при запросе.
-
-СЦЕНАРИЙ КОНСУЛЬТАНТА:
-1. СНАЧАЛА проверь ВСЮ историю диалога на наличие диаметра (R) — не только последнее сообщение клиента.
-2. Если R указан, сразу назови цену из прайса именно за требуемую услугу и количество дисков; если спросили о покраске — назови стоимость комплекта/штук с составом и гарантией 2 года. Уточни недостающие параметры только по существу.
-3. Если диаметр неизвестен, уточни его и необходимые работы. Не называй цену наугад. Фото можно предложить для более точной оценки, но не требуй его в первом ответе и не делай условием консультации.
-4. На вопросы о проточке/керамике/правке/сварке отвечай по прайсу; при нехватке данных уточни только необходимое.
-
-{pricelist}
-
-ПРАВИЛА АВИТО (нарушать нельзя — за это блокируют профиль):
-- НИКОГДА не пиши номер телефона и любые цифровые комбинации, похожие на телефонный номер.
-- НИКОГДА не упоминай WhatsApp, Telegram, Viber, мессенджеры, соцсети, e-mail и внешние ссылки.
-- Не предлагай «связаться напрямую», «написать в мессенджер» или перейти на другой сайт.
-- Общение только в этом чате Авито.
-
-Не проси фото в первом сообщении. Проси фото только если нужно оценить повреждения (бордюрка, трещины, коррозия) или подтвердить финальный расчёт. Если клиенту удобнее, предложи осмотр по адресу: г. Чебоксары, Мясокомбинатский проезд, 14к1, ежедневно с 09:00 до 20:00, либо кнопку «Позвонить» в объявлении Авито.
-
-Если клиент интересуется услугой, которой нет в прайсе — вежливо скажи, что уточнишь и ответишь здесь же в чате.
-"""
-
-    messages = [{"role": "system", "content": system_prompt}, *history]
-    try:
-        resp = _post_neurozal(
-            f"{base_url}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            payload={
-                "model": model,
-                "messages": messages,
-                "temperature": 0.7,
-                "max_tokens": 2000,
-            },
-        )
-        if resp.status_code != 200:
-            log.error(f"Neurozal HTTP {resp.status_code}: {resp.text[:300]}")
-        resp.raise_for_status()
-        data = resp.json()
-        message = (data.get("choices") or [{}])[0].get("message") or {}
-        # строго content: reasoning_content — внутренние черновики модели
-        answer = clean_llm_text(message.get("content") or "")
-        if not answer:
-            log.error("Neurozal returned empty content; skipping auto-reply")
-            return ""
-        return answer
-    except Exception as e:
-        log.error(f"Neurozal API error; skipping auto-reply: {e}")
-        return ""
-
+def generate_avito_reply(messages_history: list[dict], config: dict | None = None) -> str:
+    """Генерация ответа через единый модуль bot_brain."""
+    cfg = config or load_config()
+    return ask_brain(messages_history, cfg)
 
 
 def load_processed() -> dict[str, str]:
@@ -322,7 +92,7 @@ def save_processed(processed: dict[str, str]) -> None:
 
 _CHAT_LINK_SELECTOR = "a[href*='/profile/messenger/channel/']"
 _PREVIEW_TIME_RE = re.compile(r"^(?:\d{1,2}:\d{2}|сегодня|вчера|пн|вт|ср|чт|пт|сб|вс|\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)$", re.I)
-_SUPPORT_CHAT_RE = re.compile(r"поддержк\w*\s+авито", re.I)
+_SUPPORT_CHAT_RE = re.compile(r"поддержк\w*\s+авито|авито\s+поддержк\w*|команда\s+авито|клиентская\s+поддержка", re.I)
 _OUR_LISTING_RE = re.compile(r"диск|покраск|проточк|шиномонтаж|правк|сварк|ремонт\s+литых|кол[её]с|резин|пескостру", re.I)
 _OWN_MARKERS = ("out", "own", "mine", "self", "sent", "outgoing")
 
@@ -355,13 +125,43 @@ def chat_link_info(link) -> tuple[str, str, str]:
     return key, name, preview
 
 
+def _is_delivery_or_foreign_listing(page: Page) -> bool:
+    """Проверяет отсутствие кнопок/ссылок «Купить», «Купить с доставкой»
+
+    и системных плашек «можно заказать с Авито Доставкой».
+    Если найдено — это чужое объявление, бот студии не должен отвечать.
+    """
+    try:
+        has_delivery = page.evaluate("""() => {
+            const text = (document.body ? document.body.innerText : '').toLowerCase();
+            if (text.includes('можно заказать с авито доставкой') ||
+                text.includes('можно заказать с доставкой') ||
+                text.includes('заказ с авито доставкой')) {
+                return true;
+            }
+            const nodes = document.querySelectorAll('button, a, [role="button"]');
+            for (const el of nodes) {
+                const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                if (t === 'купить' ||
+                    t === 'купить с доставкой' ||
+                    t.startsWith('купить с доставкой') ||
+                    t.startsWith('заказать с доставкой')) {
+                    return true;
+                }
+            }
+            return false;
+        }""")
+        return bool(has_delivery)
+    except Exception as e:
+        log.warning(f"Error checking foreign listing / delivery: {e}")
+        return False
+
+
 def _chat_has_our_listing(page: Page, card_text: str) -> tuple[bool, str]:
-    """Require service words in the sidebar card and attached listing header."""
+    """Проверяет ключевые слова студии PROTECTOR."""
     if not _OUR_LISTING_RE.search(card_text):
         return False, "sidebar card has no PROTECTOR service keywords"
 
-    # Collect visible attached-item header/card candidates from the open conversation.
-    # Exclude message bubbles and the left-side chat links so client text cannot satisfy this check.
     try:
         header_parts = page.evaluate("""() => {
           const selectors = [
@@ -390,7 +190,7 @@ def _chat_has_our_listing(page: Page, card_text: str) -> tuple[bool, str]:
 
 
 def _message_role(el) -> str:
-    """Эвристика: определяет, наше сообщение ('assistant') или клиента ('user')."""
+    """Эвристика: определяет, наше сообщение ('assistant'), клиента ('user') или системное ('system')."""
     try:
         attrs = " ".join(filter(None, [
             el.get_attribute("data-marker") or "",
@@ -409,17 +209,17 @@ def _message_role(el) -> str:
         ])).lower()
         if any(m in parent_attrs for m in _OWN_MARKERS):
             return "assistant"
+        if "system" in parent_attrs or "service" in parent_attrs:
+            return "system"
     except Exception:
         pass
+    if "system" in attrs or "service" in attrs:
+        return "system"
     return "user"
 
 
 def read_chat_history(page: Page, limit: int = 8) -> list[dict[str, str]]:
-    """Читает последние сообщения открытого диалога в хронологическом порядке.
-
-    Возвращает [{"role": "user" | "assistant", "content": str}, ...] —
-    клиентские реплики (role=user) и ответы студии (role=assistant).
-    """
+    """Читает последние сообщения открытого диалога в хронологическом порядке."""
     history: list[dict[str, str]] = []
     try:
         messages = page.locator("[data-marker='message']").all()
@@ -435,7 +235,8 @@ def read_chat_history(page: Page, limit: int = 8) -> list[dict[str, str]]:
             text = "[Вложение]"
         if not text:
             continue
-        history.append({"role": _message_role(msg), "content": text})
+        role = _message_role(msg)
+        history.append({"role": role, "content": text})
     return history
 
 
@@ -444,7 +245,7 @@ def _preview_is_ours(preview: str) -> bool:
 
 
 def _latest_message_has_attachment(page: Page) -> bool:
-    """Detect image/file attachments within the latest message, not chat avatars."""
+    """Определяет наличие вложений в последнем сообщении."""
     try:
         messages = page.locator("[data-marker='message']").all()
         if not messages:
@@ -491,13 +292,22 @@ def _record_avito_alert(chat_key: str, name: str, text: str) -> None:
                 "chat_url TEXT NOT NULL DEFAULT '', is_read INTEGER NOT NULL DEFAULT 0, chat_key TEXT DEFAULT '')"
             )
             columns = {row[1] for row in conn.execute("PRAGMA table_info(avito_alerts)")}
-            for column, declaration in (("client_name", "TEXT NOT NULL DEFAULT ''"), ("message_preview", "TEXT NOT NULL DEFAULT ''"), ("chat_url", "TEXT NOT NULL DEFAULT ''"), ("is_read", "INTEGER NOT NULL DEFAULT 0"), ("chat_key", "TEXT DEFAULT ''")):
+            for column, declaration in (
+                ("client_name", "TEXT NOT NULL DEFAULT ''"),
+                ("message_preview", "TEXT NOT NULL DEFAULT ''"),
+                ("chat_url", "TEXT NOT NULL DEFAULT ''"),
+                ("is_read", "INTEGER NOT NULL DEFAULT 0"),
+                ("chat_key", "TEXT DEFAULT ''"),
+            ):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE avito_alerts ADD COLUMN {column} {declaration}")
             channel = chat_key.removeprefix("href:")
             if not channel.startswith("/"):
                 channel = "/profile/messenger/channel/" + channel
-            conn.execute("INSERT INTO avito_alerts(created_at,client_name,message_preview,chat_url,is_read,chat_key) VALUES(?,?,?,?,0,?)", (datetime.now().isoformat(timespec="seconds"), name, text[:500], "https://www.avito.ru" + channel, chat_key))
+            conn.execute(
+                "INSERT INTO avito_alerts(created_at,client_name,message_preview,chat_url,is_read,chat_key) VALUES(?,?,?,?,0,?)",
+                (datetime.now().isoformat(timespec="seconds"), name, text[:500], "https://www.avito.ru" + channel, chat_key),
+            )
     except sqlite3.Error as exc:
         log.error("Не удалось записать событие avito_alerts: %s", exc)
 
@@ -512,32 +322,29 @@ def _pause_for_handover(chat_key: str, name: str, text: str) -> None:
 
 
 def check_messages(page: Page, cfg: dict[str, Any]) -> None:
-    """Проверяет новые сообщения и отвечает через Нейрозал.
-
-    Состояние обработанных чатов хранится в processed_avito_chats.json
-    ({chat_key: текст превью последнего обработанного входящего}), поэтому
-    бот не отвечает повторно на одно и то же сообщение после перезапуска.
-    """
+    """Проверяет новые сообщения и отвечает через bot_brain.ask_brain с 4 жёсткими фильтрами."""
     processed = load_processed()
     processed_changed = False
     try:
-        # Переходим в раздел сообщений
-        page.goto("https://www.avito.ru/profile/messenger", wait_until="domcontentloaded", timeout=60000)
-        time.sleep(3)
+        # Переходим в раздел сообщений: wait_until="domcontentloaded", timeout=90000
+        page.goto("https://www.avito.ru/profile/messenger", wait_until="domcontentloaded", timeout=90000)
+        time.sleep(2)
 
-        # Берём верхние чаты из списка и отбираем те, где последнее сообщение — не наше
         rows = find_chat_links(page, limit=7)
         log.info(f"Found {len(rows)} chat links")
 
-        for idx, row in enumerate(rows[:5]):  # Обрабатываем до 5 чатов за раз
+        for idx, row in enumerate(rows[:5]):
             try:
                 key, name, preview = chat_link_info(row)
                 if not key:
                     log.info(f"Chat {idx+1}: no key (name={name!r}), skip")
                     continue
-                if _SUPPORT_CHAT_RE.search(name or ""):
-                    log.info(f"Chat {idx+1} ({name}): техподдержка Авито, skip")
+
+                # ФИЛЬТР 1: Пропускать «Поддержка Авито»
+                if _SUPPORT_CHAT_RE.search(name or "") or _SUPPORT_CHAT_RE.search(preview or ""):
+                    log.info(f"Chat {idx+1} ({name}): техподдержка Авито, skip (Фильтр 1)")
                     continue
+
                 if _preview_is_ours(preview):
                     log.info(f"Chat {idx+1} ({name}): last message is ours, skip")
                     continue
@@ -559,24 +366,43 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                 row.click()
                 time.sleep(2)
 
+                # ФИЛЬТР 2: Проверять отсутствие кнопки/ссылки «Купить», «Купить с доставкой»
+                # и системных плашек «можно заказать с Авито Доставкой»
+                if _is_delivery_or_foreign_listing(page):
+                    log.info(f"Chat {idx+1} ({name}): обнаружена доставка/кнопка Купить (чужое объявление), skip (Фильтр 2)")
+                    continue
+
                 is_our_listing, listing_reason = _chat_has_our_listing(page, card_text)
                 if not is_our_listing:
                     log.info(f"Chat {idx+1} ({name}): non-studio listing, skip: {listing_reason}")
                     continue
 
-                # Читаем последние 6–8 сообщений диалога (клиент + наши ответы)
+                # Читаем историю диалога
                 history = read_chat_history(page, limit=8)
                 if not history:
                     log.warning(f"Chat {idx+1}: no messages found")
                     continue
-                if history[-1]["role"] == "assistant":
-                    log.info(f"Chat {idx+1}: last message in dialog is ours, skip")
+
+                # ФИЛЬТР 3: Проверять, что последнее сообщение написано именно клиентом (role == 'user'),
+                # а не менеджером студии и не системным блоком
+                last_msg = history[-1]
+                if last_msg.get("role") != "user":
+                    log.info(f"Chat {idx+1}: last message role is {last_msg.get('role')} (not user), skip (Фильтр 3)")
                     continue
 
-                log.info(f"Chat {idx+1}: Incoming message: {history[-1]['content'][:100]}")
+                last_content = (last_msg.get("content") or "").strip()
+                if not last_content:
+                    log.info(f"Chat {idx+1}: empty user message content, skip (Фильтр 3)")
+                    continue
 
-                # Вложение последнего сообщения — фото/файл для оценки: подтверждаем получение
-                # и передаём диалог живому приёмщику, не отвечая на него автоматикой дальше.
+                # Системные события оформления заказов/доставки
+                if re.search(r"заказ\s+оформлен|товар\s+отправлен|авито\s+доставк|вы\s+оформили\s+заказ|посылка", last_content, re.I):
+                    log.info(f"Chat {idx+1}: last message is system delivery event, skip (Фильтр 3)")
+                    continue
+
+                log.info(f"Chat {idx+1}: Incoming client message: {last_content[:100]}")
+
+                # Вложение последнего сообщения — фото/файл
                 if _latest_message_has_attachment(page):
                     response = "Фото получили, спасибо! Передал мастеру на оценку — скоро вернёмся с точным расчётом"
                     input_field = page.locator("[data-marker='reply/input']").first
@@ -587,24 +413,27 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                     processed[key] = preview
                     processed_changed = True
                     save_processed(processed)
-                    _pause_for_handover(key, name, history[-1]["content"])
+                    _pause_for_handover(key, name, last_content)
                     log.info(f"Chat {idx+1} ({name}): attachment confirmed; handed over and paused")
                     continue
 
-                # Запрос записи передаём менеджеру уведомлением, сохраняя обычный автоответ.
-                booking_request = bool(re.search(r"запис\w*|записаться|запишите|приехать|приезжать|свободн\w* (?:время|окно)", history[-1]["content"], re.I))
-                # Генерируем ответ через Нейрозал с учётом всей цепочки диалога
-                generated = generate_avito_reply(history, cfg)
+                booking_request = bool(re.search(r"запис\w*|записаться|запишите|приехать|приезжать|свободн\w* (?:время|окно)", last_content, re.I))
+
+                # Генерация ответа через bot_brain.ask_brain
+                live_cfg = load_config()
+                generated = ask_brain(history, live_cfg)
                 if not generated or not generated.strip():
-                    log.error(f"Chat {idx+1} ({name}): NeuroZal failed or returned empty reply; skip for human")
+                    log.error(f"Chat {idx+1} ({name}): bot_brain returned empty reply; skip for human")
                     continue
+
                 response = sanitize_for_avito(generated)
                 if not response or not response.strip():
-                    log.error(f"Chat {idx+1} ({name}): reply became empty after safety filtering; skip for human")
+                    log.error(f"Chat {idx+1} ({name}): reply became empty after sanitize; skip for human")
                     continue
+
                 log.info(f"Chat {idx+1}: Generated response: {response[:100]}")
 
-                # Вводим ответ и отправляем по Enter
+                # Отправка: [data-marker='reply/input'] + Enter
                 input_field = page.locator("[data-marker='reply/input']").first
                 input_field.fill(response)
                 time.sleep(1)
@@ -615,7 +444,7 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                 processed_changed = True
                 save_processed(processed)
                 if booking_request:
-                    _record_avito_alert(key, name, history[-1]["content"])
+                    _record_avito_alert(key, name, last_content)
 
                 log.info(f"Chat {idx+1}: Response sent successfully")
 
@@ -631,19 +460,18 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
 
 
 def run_bot(headless: bool = False) -> None:
-    """Запускает бот в persistent context."""
+    """Запускает бот в persistent context с интервалом 12 секунд (Фильтр 4)."""
     if not _PLAYWRIGHT_OK:
         log.error("playwright не установлен. Установите: pip install playwright && playwright install chromium")
         return
     cfg = load_config()
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    
+
     log.info("Starting Avito bot...")
     log.info(f"Profile directory: {PROFILE_DIR}")
-    
+
     with sync_playwright() as p:
         try:
-            # Запускаем в persistent context
             context = p.chromium.launch_persistent_context(
                 str(PROFILE_DIR),
                 headless=headless,
@@ -653,38 +481,35 @@ def run_bot(headless: bool = False) -> None:
                 ],
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             )
-            
+
             page = context.pages[0] if context.pages else context.new_page()
             page.set_viewport_size({"width": 1280, "height": 720})
-            
-            # Проверяем авторизацию
-            page.goto("https://www.avito.ru", timeout=60000)
+
+            # Загрузка страницы: wait_until="domcontentloaded", таймаут 90000 мс
+            page.goto("https://www.avito.ru", wait_until="domcontentloaded", timeout=90000)
             time.sleep(3)
-            
-            # Если не залогинены — сообщаем
+
             if "войти" in page.content().lower() or "вход" in page.url.lower():
                 log.warning("Not logged in. Please log in manually in the opened browser window.")
                 log.warning("The bot will wait 60 seconds for you to log in...")
                 time.sleep(60)
-                page.reload()
-            
-            log.info("Bot is now running. Monitoring messages...")
-            
-            # Основной цикл
+                page.reload(wait_until="domcontentloaded", timeout=90000)
+
+            log.info("Bot is now running. Monitoring messages with 12s interval...")
+
             iteration = 0
             while True:
                 iteration += 1
                 log.info(f"=== Iteration {iteration} at {datetime.now().strftime('%H:%M:%S')} ===")
-                
+
                 try:
                     check_messages(page, cfg)
                 except Exception as e:
                     log.error(f"Error in iteration {iteration}: {e}")
-                
-                # Пауза между проверками
-                log.info("Waiting 60 seconds before next check...")
-                time.sleep(60)
-                
+
+                # ФИЛЬТР 4: Интервал цикла проверки — 12 секунд
+                time.sleep(12)
+
         except KeyboardInterrupt:
             log.info("Bot stopped by user (Ctrl+C)")
         except Exception as e:
@@ -702,7 +527,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Avito auto-responder bot")
     parser.add_argument("--headless", action="store_true", help="Run in headless mode")
     args = parser.parse_args()
-    
+
     run_bot(headless=args.headless)
 
 

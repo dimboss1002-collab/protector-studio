@@ -40,8 +40,14 @@ SERVICES = [
     {"k": "dimet", "service": "Димет / сварка", "base": 200, "per": 0, "units": 0},
 ]
 SIZES = list(range(13, 24))  # R13 .. R23
-PAINT_COLORS = ["черный глянец", "черный сатин", "графит (мерседес)", "алюмохром",
-                "австр. серебро", "со своим цветом"]
+PAINT_COLORS_STANDARD = ["черный глянец", "черный сатин", "графит (мерседес)"]
+PAINT_COLORS_ORIGINAL = ["алюмохром", "австр. серебро", "кэнди", "со своим цветом"]
+PAINT_COLORS = PAINT_COLORS_STANDARD + PAINT_COLORS_ORIGINAL  # обратная совместимость
+
+
+def paint_colors_for(paint_type) -> list[str]:
+    """Цвета по типу покраски: 0/None — стандартная, 1 — оригинальная."""
+    return PAINT_COLORS_ORIGINAL if paint_type == 1 else PAINT_COLORS_STANDARD
 PAINT_TYPES = ["стандартная", "оригинальная"]  # 0 или 1
 
 # Шиномонтаж: типы авто и доступные радиусы
@@ -305,6 +311,7 @@ def ask_llm(user_message: str, chat_id: int) -> str:
 Ты — старший менеджер студии реставрации дисков и бережного шиномонтажа «PROTECTOR» (Чебоксары, Мясокомбинатский проезд, 14к1, тел. 8 (8352) 59-07-99).
 Отвечай вежливо, коротко и точно по прайсу. При необходимости уточняй детали или предлагай прислать фото дисков.
 ВАЖНО: если клиент НЕ указал диаметр (радиус R) дисков или объём работ, категорически запрещено называть цену наугад. Вежливо поприветствуй клиента, уточни диаметр (R), нужен ли комплект (4 шт.) или один диск, какие работы требуются (покраска, проточка, правка, сварка) и попроси прислать фото дисков для точного расчёта.
+АЛМАЗНАЯ ПРОТОЧКА: если клиент спрашивает цену проточки без уточнения количества, называй цену ЗА КОМПЛЕКТ из 4 дисков, в скобках указывай цену за 1 диск (например: «Проточка R17 = 7 280 ₽ за комплект 4 шт. (1 820 ₽ / диск)»).
 
 АКТУАЛЬНЫЙ ПРАЙС:
 {pricelist}
@@ -413,6 +420,11 @@ def quote_text(state: dict) -> str:
                 lines.append(f"Цвет: {color or 'свой'}")
                 lines.append("")
                 lines.append(f"💰 <b>{fmt(price)}</b>")
+        elif sv["k"] == "protochka":
+            per_disk = calc_price(sv, size, color)
+            price = per_disk * 4
+            lines.append("")
+            lines.append(f"💰 <b>{fmt(price)} за комплект 4 шт. ({fmt(per_disk)} / диск)</b>")
         else:
             price = calc_price(sv, size, color)
             lines.append("")
@@ -531,8 +543,11 @@ def ask_size(token: str, chat_id: int) -> None:
 
 
 def confirm_color(token: str, chat_id: int) -> None:
-    buttons = keyboard([(c, f"cl:{i}") for i, c in enumerate(PAINT_COLORS)], width=1)
-    send(chat_id, token, "Выберите цвет:", buttons)
+    st = STATE.get(chat_id, {})
+    colors = paint_colors_for(st.get("paint_type"))
+    buttons = keyboard([(c, f"cl:{i}") for i, c in enumerate(colors)], width=1)
+    label = "оригинальной" if st.get("paint_type") == 1 else "стандартной"
+    send(chat_id, token, f"Выберите цвет ({label} покраски):", buttons)
 
 
 def ask_paint_type(token: str, chat_id: int) -> None:
@@ -589,7 +604,8 @@ def _route_callback(token: str, chat_id: int, data: str) -> None:
         confirm_color(token, chat_id)
     elif data.startswith("cl:"):
         idx = int(data.split(":")[1])
-        color = PAINT_COLORS[idx] if 0 <= idx < len(PAINT_COLORS) else "свой"
+        colors = paint_colors_for(st.get("paint_type"))
+        color = colors[idx] if 0 <= idx < len(colors) else "свой"
         st["color"] = color
         if color == "со своим цветом":
             st["color"] = "свой цвет"

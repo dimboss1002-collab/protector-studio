@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 import sys
 import time
 from datetime import datetime
@@ -38,6 +39,8 @@ CONFIG_FILE = APP_DIR / "kassa_desktop" / "config.json"
 PROFILE_DIR = APP_DIR / "avito_profile"
 PRICE_FILE = APP_DIR / "pricelist.txt"
 PROCESSED_FILE = APP_DIR / "processed_avito_chats.json"
+HANDOVER_FILE = APP_DIR / "handover_chats.json"
+KASSA_DB = APP_DIR / "kassa_desktop" / "kassa.db"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -167,8 +170,8 @@ def clean_llm_text(text: str) -> str:
 
 
 SAFE_REPLY = (
-    "Здравствуйте! Пришлите, пожалуйста, фото дисков прямо в этот чат Авито — так мы точно "
-    "рассчитаем стоимость. Приезжайте на осмотр: г. Чебоксары, Мясокомбинатский проезд, 14к1, "
+    "Здравствуйте! Подскажите, пожалуйста, радиус дисков и какие работы нужны — покраска, проточка, правка или сварка. "
+    "Приезжайте на осмотр: г. Чебоксары, Мясокомбинатский проезд, 14к1, "
     "ежедневно с 09:00 до 20:00. Или нажмите кнопку «Позвонить» в объявлении Авито."
 )
 
@@ -253,11 +256,11 @@ def generate_avito_reply(messages_history: list[dict], config: dict) -> str:
 Отвечай вежливо, профессионально, кратко. Используй наш прайс-лист ниже.
 Всегда указывай цены в рублях и адрес при запросе.
 
-СЦЕНАРИЙ КОНСУЛЬТАНТА (строго по шагам):
+СЦЕНАРИЙ КОНСУЛЬТАНТА:
 1. СНАЧАЛА проверь ВСЮ историю диалога на наличие диаметра (R) — не только последнее сообщение клиента.
-2. Если диаметр (R) УЖЕ указан в любом сообщении диалога (например, клиент сначала написал «R16», а вторым сообщением спросил «Сколько стоит?») — НЕ спрашивай диаметр повторно. Сразу назови точную стоимость из прайса за комплект 4 шт., состав работ (что входит в покраску: пескоструй, обезжиривание, грунт, покраска, лак) и гарантию 2 года. В конце задай ОДИН логичный уточняющий вопрос — про проточку, керамику или фото дисков.
-3. Уточняй диаметр R ТОЛЬКО если его не было ни в одном сообщении диалога. В этом случае вежливо поприветствуй клиента, уточни диаметр (R), нужен ли комплект (4 шт.) или один диск, какие работы требуются (покраска, проточка, правка, сварка) и попроси прислать фото дисков в чат для точного расчёта. Цену наугад не называй.
-4. Если клиент просит проточку/керамику/правку/сварку — называй цены из прайса; если диаметр известен — сразу полную стоимость.
+2. Если R указан, сразу назови цену из прайса именно за требуемую услугу и количество дисков; если спросили о покраске — назови стоимость комплекта/штук с составом и гарантией 2 года. Уточни недостающие параметры только по существу.
+3. Если диаметр неизвестен, уточни его и необходимые работы. Не называй цену наугад. Фото можно предложить для более точной оценки, но не требуй его в первом ответе и не делай условием консультации.
+4. На вопросы о проточке/керамике/правке/сварке отвечай по прайсу; при нехватке данных уточни только необходимое.
 
 {pricelist}
 
@@ -267,10 +270,7 @@ def generate_avito_reply(messages_history: list[dict], config: dict) -> str:
 - Не предлагай «связаться напрямую», «написать в мессенджер» или перейти на другой сайт.
 - Общение только в этом чате Авито.
 
-Вместо контактов всегда предлагай один из вариантов:
-- прислать фото дисков прямо в этот чат Авито — так мы точно рассчитаем стоимость;
-- приехать на осмотр: г. Чебоксары, Мясокомбинатский проезд, 14к1, ежедневно с 09:00 до 20:00;
-- нажать кнопку «Позвонить» прямо в объявлении Авито.
+Не проси фото в первом сообщении. Проси фото только если нужно оценить повреждения (бордюрка, трещины, коррозия) или подтвердить финальный расчёт. Если клиенту удобнее, предложи осмотр по адресу: г. Чебоксары, Мясокомбинатский проезд, 14к1, ежедневно с 09:00 до 20:00, либо кнопку «Позвонить» в объявлении Авито.
 
 Если клиент интересуется услугой, которой нет в прайсе — вежливо скажи, что уточнишь и ответишь здесь же в чате.
 """
@@ -393,11 +393,14 @@ def read_chat_history(page: Page, limit: int = 8) -> list[dict[str, str]]:
         messages = page.locator("[data-marker='message']").all()
     except Exception:
         messages = []
-    for msg in messages[-limit:]:
+    selected = messages[-limit:]
+    for index, msg in enumerate(selected):
         try:
             text = msg.inner_text().strip()
         except Exception:
-            continue
+            text = ""
+        if not text and index == len(selected) - 1 and _latest_message_has_attachment(page):
+            text = "[Вложение]"
         if not text:
             continue
         history.append({"role": _message_role(msg), "content": text})
@@ -406,6 +409,74 @@ def read_chat_history(page: Page, limit: int = 8) -> list[dict[str, str]]:
 
 def _preview_is_ours(preview: str) -> bool:
     return preview.lstrip().lower().startswith(("вы:", "вы :"))
+
+
+def _latest_message_has_attachment(page: Page) -> bool:
+    """Detect image/file attachments within the latest message, not chat avatars."""
+    try:
+        messages = page.locator("[data-marker='message']").all()
+        if not messages:
+            return False
+        latest = messages[-1]
+        for selector in (
+            "[data-marker*='image']", "[data-marker*='file']", "[data-marker*='attachment']",
+            "img", "a[href*='image']", "a[href*='file']", "[class*='attachment']",
+            "[class*='image']", "[class*='file']",
+        ):
+            try:
+                if latest.locator(selector).count() > 0:
+                    return True
+            except Exception:
+                continue
+        for attr in ("data-marker", "class", "data-type", "data-testid"):
+            try:
+                value = latest.get_attribute(attr) or ""
+            except Exception:
+                value = ""
+            if re.search(r"attach|image|photo|picture|file|изображ|фото|влож", value, re.I):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _load_handover_chats() -> dict[str, Any]:
+    try:
+        data = json.loads(HANDOVER_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _record_avito_alert(chat_key: str, name: str, text: str) -> None:
+    try:
+        KASSA_DB.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(KASSA_DB), timeout=10) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS avito_alerts ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, "
+                "client_name TEXT NOT NULL DEFAULT '', message_preview TEXT NOT NULL DEFAULT '', "
+                "chat_url TEXT NOT NULL DEFAULT '', is_read INTEGER NOT NULL DEFAULT 0, chat_key TEXT DEFAULT '')"
+            )
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(avito_alerts)")}
+            for column, declaration in (("client_name", "TEXT NOT NULL DEFAULT ''"), ("message_preview", "TEXT NOT NULL DEFAULT ''"), ("chat_url", "TEXT NOT NULL DEFAULT ''"), ("is_read", "INTEGER NOT NULL DEFAULT 0"), ("chat_key", "TEXT DEFAULT ''")):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE avito_alerts ADD COLUMN {column} {declaration}")
+            channel = chat_key.removeprefix("href:")
+            if not channel.startswith("/"):
+                channel = "/profile/messenger/channel/" + channel
+            conn.execute("INSERT INTO avito_alerts(created_at,client_name,message_preview,chat_url,is_read,chat_key) VALUES(?,?,?,?,0,?)", (datetime.now().isoformat(timespec="seconds"), name, text[:500], "https://www.avito.ru" + channel, chat_key))
+    except sqlite3.Error as exc:
+        log.error("Не удалось записать событие avito_alerts: %s", exc)
+
+
+def _pause_for_handover(chat_key: str, name: str, text: str) -> None:
+    paused = _load_handover_chats()
+    paused[chat_key] = {"name": name, "message": text[:500], "paused_at": datetime.now().isoformat(timespec="seconds")}
+    tmp = HANDOVER_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(paused, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(HANDOVER_FILE)
+    _record_avito_alert(chat_key, name, text)
 
 
 def check_messages(page: Page, cfg: dict[str, Any]) -> None:
@@ -435,14 +506,14 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                 if _SUPPORT_CHAT_RE.search(name or ""):
                     log.info(f"Chat {idx+1} ({name}): техподдержка Авито, skip")
                     continue
-                if not preview:
-                    log.info(f"Chat {idx+1} ({name}): empty preview, skip")
-                    continue
                 if _preview_is_ours(preview):
                     log.info(f"Chat {idx+1} ({name}): last message is ours, skip")
                     continue
                 if processed.get(key) == preview:
                     log.info(f"Chat {idx+1} ({name}): already processed, skip")
+                    continue
+                if key in _load_handover_chats():
+                    log.info(f"Chat {idx+1} ({name}): paused for manager handover, skip")
                     continue
 
                 row.click()
@@ -459,6 +530,24 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
 
                 log.info(f"Chat {idx+1}: Incoming message: {history[-1]['content'][:100]}")
 
+                # Вложение последнего сообщения — фото/файл для оценки: подтверждаем получение
+                # и передаём диалог живому приёмщику, не отвечая на него автоматикой дальше.
+                if _latest_message_has_attachment(page):
+                    response = "Фото получили, спасибо! Передал мастеру на оценку — скоро вернёмся с точным расчётом"
+                    input_field = page.locator("[data-marker='reply/input']").first
+                    input_field.fill(response)
+                    time.sleep(1)
+                    input_field.press("Enter")
+                    time.sleep(2)
+                    processed[key] = preview
+                    processed_changed = True
+                    save_processed(processed)
+                    _pause_for_handover(key, name, history[-1]["content"])
+                    log.info(f"Chat {idx+1} ({name}): attachment confirmed; handed over and paused")
+                    continue
+
+                # Запрос записи передаём менеджеру уведомлением, сохраняя обычный автоответ.
+                booking_request = bool(re.search(r"запис\w*|записаться|запишите|приехать|приезжать|свободн\w* (?:время|окно)", history[-1]["content"], re.I))
                 # Генерируем ответ через Нейрозал с учётом всей цепочки диалога
                 response = sanitize_for_avito(generate_avito_reply(history, cfg))
                 log.info(f"Chat {idx+1}: Generated response: {response[:100]}")
@@ -473,6 +562,8 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                 processed[key] = preview
                 processed_changed = True
                 save_processed(processed)
+                if booking_request:
+                    _record_avito_alert(key, name, history[-1]["content"])
 
                 log.info(f"Chat {idx+1}: Response sent successfully")
 

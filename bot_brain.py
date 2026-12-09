@@ -145,7 +145,7 @@ def get_llm_credentials(config: dict[str, Any] | None = None) -> tuple[str, str,
 def ask_brain(history: list[dict], config: dict | None = None) -> str:
     """Отправляет запрос к NeuroZal и возвращает готовый ответ приёмщика.
 
-    - Делает до 2 попыток (таймаут 25 сек) с паузой 2 сек при сбое.
+    - Делает до 2 попыток (таймаут 18 сек) с паузой 2 сек при сбое.
     - При неудаче возвращает пустую строку (никаких заглушек).
     """
     api_key, base_url, model = get_llm_credentials(config)
@@ -198,7 +198,7 @@ def ask_brain(history: list[dict], config: dict | None = None) -> str:
                     "temperature": 0.35,
                     "max_tokens": 1000,
                 },
-                timeout=50,
+                timeout=18,
             )
             if resp.status_code == 200:
                 data = resp.json()

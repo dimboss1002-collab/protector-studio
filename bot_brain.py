@@ -100,12 +100,11 @@ def load_config() -> dict[str, Any]:
 
 def get_llm_credentials(config: dict[str, Any] | None = None) -> tuple[str, str, str]:
     """Получает (api_key, base_url, model) из переданного конфига или config.json."""
-    cfg = dict(config or {})
-    if not cfg and CONFIG_FILE.exists():
-        cfg = load_config()
+    cfg = dict(config or load_config())
 
     api_key = (
-        cfg.get("api_key")
+        cfg.get("neurozal_api_key")
+        or cfg.get("api_key")
         or cfg.get("neuro_api_key")
         or (cfg.get("ai", {}).get("providers", {}).get("neurozal", {}).get("api_key"))
         or ""
@@ -114,7 +113,8 @@ def get_llm_credentials(config: dict[str, Any] | None = None) -> tuple[str, str,
         try:
             root_cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             api_key = (
-                root_cfg.get("api_key")
+                root_cfg.get("neurozal_api_key")
+                or root_cfg.get("api_key")
                 or root_cfg.get("neuro_api_key")
                 or (root_cfg.get("ai", {}).get("providers", {}).get("neurozal", {}).get("api_key"))
                 or ""
@@ -130,7 +130,8 @@ def get_llm_credentials(config: dict[str, Any] | None = None) -> tuple[str, str,
     )
 
     model = (
-        cfg.get("model")
+        cfg.get("neurozal_model")
+        or cfg.get("model")
         or cfg.get("neuro_model")
         or (cfg.get("ai", {}).get("providers", {}).get("neurozal", {}).get("model"))
         or "deepseek-v4.1-flash"
@@ -142,16 +143,28 @@ def get_llm_credentials(config: dict[str, Any] | None = None) -> tuple[str, str,
     return str(api_key).strip(), str(base_url).strip().rstrip("/"), model
 
 
-def ask_brain(history: list[dict], config: dict | None = None) -> str:
+class NeuroZalError(Exception):
+    """Ошибка провайдера с исходным HTTP-кодом и полным текстом ответа."""
+
+    def __init__(self, status_code: int, response_text: str):
+        super().__init__(response_text)
+        self.status_code = status_code
+        self.response_text = response_text
+
+
+def ask_brain(history: list[dict], config: dict | None = None, *, raise_errors: bool = False) -> str:
     """Отправляет запрос к NeuroZal и возвращает готовый ответ приёмщика.
 
     - Делает до 2 попыток (таймаут 18 сек) с паузой 2 сек при сбое;
       после таймаута зависшего шлюза повторно не ждёт.
     - При неудаче возвращает пустую строку (никаких заглушек).
+    - Для песочницы raise_errors=True передаёт код и текст ошибки без повтора.
     """
     api_key, base_url, model = get_llm_credentials(config)
     if not api_key:
         log.error("NeuroZal API key is empty; cannot ask brain")
+        if raise_errors:
+            raise NeuroZalError(400, "API-ключ NeuroZal не задан в Справочниках")
         return ""
 
     clean_history: list[dict[str, str]] = []
@@ -209,13 +222,28 @@ def ask_brain(history: list[dict], config: dict | None = None) -> str:
                 cleaned = sanitize_for_avito(content)
                 if cleaned:
                     return cleaned
+                if raise_errors:
+                    raise NeuroZalError(502, "NeuroZal HTTP 200: нет пригодного ответа клиенту.\n" + resp.text)
                 log.warning(f"NeuroZal returned empty response on attempt {attempt + 1}")
             else:
+                if raise_errors:
+                    raise NeuroZalError(resp.status_code, resp.text)
                 log.warning(f"NeuroZal HTTP {resp.status_code} on attempt {attempt + 1}: {resp.text[:200]}")
+        except NeuroZalError:
+            raise
         except requests.exceptions.Timeout as e:
+            if raise_errors:
+                if e.response is not None:
+                    raise NeuroZalError(e.response.status_code, e.response.text) from e
+                raise NeuroZalError(504, f"Таймаут NeuroZal: HTTP-ответ не получен. {e}") from e
             log.warning(f"NeuroZal timeout on attempt {attempt + 1}: {e}")
             break
         except Exception as e:
+            if raise_errors:
+                response = getattr(e, "response", None)
+                if response is not None:
+                    raise NeuroZalError(response.status_code, response.text) from e
+                raise NeuroZalError(502, f"Ошибка запроса NeuroZal: {e}") from e
             log.warning(f"NeuroZal request error on attempt {attempt + 1}: {e}")
 
         if attempt < 1:

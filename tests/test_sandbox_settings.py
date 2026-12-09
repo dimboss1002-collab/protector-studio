@@ -1,0 +1,197 @@
+"""Offline regressions for sandbox errors and integration settings."""
+from __future__ import annotations
+
+import asyncio
+import json
+import unittest
+from unittest.mock import patch
+
+import requests
+import bot_brain as brain
+import tests.test_kassa_accounting as accounting
+
+HISTORY = [{"role": "user", "content": "Сколько стоит покраска R17?"}]
+
+
+def response(status, text):
+    result = requests.Response()
+    result.status_code = status
+    result.encoding = "utf-8"
+    result._content = text.encode("utf-8")
+    return result
+
+
+class SandboxSettingsTests(unittest.TestCase):
+    def setUp(self):
+        fixture = accounting.KassaAccountingTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.app = fixture.app
+        self.directory = fixture.directory
+        self.app.ROOT = self.directory
+        self.enterContext(patch.object(brain, "CONFIG_FILE", self.app.CFG))
+        self.enterContext(patch.object(brain, "get_pricelist", return_value="Тестовый прайс"))
+
+    def request(self, method, path, payload=None):
+        """Call the ASGI app directly; no sockets, httpx, or production worker."""
+        async def call():
+            sent = []
+            body = json.dumps(payload).encode() if payload is not None else b""
+            scope = {
+                "type": "http", "asgi": {"version": "3.0"},
+                "http_version": "1.1", "method": method, "scheme": "http",
+                "path": path, "raw_path": path.encode(), "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+                "client": ("127.0.0.1", 1), "server": ("test", 80),
+            }
+
+            async def receive():
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            async def send(message):
+                sent.append(message)
+
+            await self.app.app(scope, receive, send)
+            status = next(x["status"] for x in sent if x["type"] == "http.response.start")
+            content = b"".join(x.get("body", b"") for x in sent if x["type"] == "http.response.body")
+            return status, json.loads(content)
+
+        return asyncio.run(call())
+
+    def save_credentials(self, key_name="api_key", model_name="model", method="POST"):
+        return self.request(method, "/api/settings", {key_name: "test-key", model_name: "test-model"})
+
+    def test_save_read_and_request_all_credential_aliases(self):
+        for method in ("POST", "PUT"):
+            for key, model in (
+                ("neurozal_api_key", "neurozal_model"),
+                ("api_key", "model"),
+                ("neuro_api_key", "neuro_model"),
+            ):
+                with self.subTest(method=method, key=key):
+                    self.assertEqual(self.save_credentials(key, model, method), (200, {"ok": True}))
+                    saved = self.app.cfg_read()
+                    for alias in ("api_key", "neurozal_api_key", "neuro_api_key"):
+                        self.assertEqual(saved[alias], "test-key")
+                    for alias in ("model", "neurozal_model", "neuro_model"):
+                        self.assertEqual(saved[alias], "test-model")
+                    self.assertEqual(brain.get_llm_credentials({key: "test-key", model: "test-model"})[::2],
+                                     ("test-key", "test-model"))
+                    self.app.cfg_write({key: "test-key", model: "test-model"})
+                    with patch.object(brain.requests, "post", return_value=response(
+                        200, json.dumps({"choices": [{"message": {"content": "Покраска комплекта стоит 14500 рублей."}}]})
+                    )) as post:
+                        status, data = self.request("POST", "/api/avito", {"messages": HISTORY})
+                    self.assertEqual(status, 200)
+                    self.assertIn("14500", data["reply"])
+                    self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer test-key")
+                    self.assertEqual(post.call_args.kwargs["json"]["model"], "test-model")
+                    _, boot = self.request("GET", "/api/bootstrap")
+                    self.assertEqual(boot["neurozal_model"], "test-model")
+
+    def test_nested_credentials_remain_supported_and_synchronized(self):
+        self.app.cfg_write({"ai": {"providers": {"neurozal": {
+            "api_key": "nested-key", "model": "nested-model", "base_url": "https://example.test/v1/"
+        }}}})
+        self.assertEqual(brain.get_llm_credentials(),
+                         ("nested-key", "https://example.test/v1", "nested-model"))
+        self.save_credentials()
+        nested = self.app.cfg_read()["ai"]["providers"]["neurozal"]
+        self.assertEqual((nested["api_key"], nested["model"]), ("test-key", "test-model"))
+
+    def test_new_aliases_take_precedence_and_blank_input_preserves_key(self):
+        self.assertEqual(brain.get_llm_credentials({
+            "neurozal_api_key": "new", "api_key": "old",
+            "neurozal_model": "new-model", "model": "old-model",
+        })[::2], ("new", "new-model"))
+        self.save_credentials()
+        self.request("PUT", "/api/settings", {"neurozal_api_key": "", "api_key": ""})
+        self.assertEqual(self.app.cfg_read()["neurozal_api_key"], "test-key")
+
+    def test_provider_http_status_and_full_body_survive_sandbox(self):
+        self.save_credentials()
+        for status in (400, 401, 403, 429, 500, 502, 503, 504):
+            text = '  {"error": "Отказ NeuroZal: ' + ("подробности " * 60) + '"}\n'
+            with self.subTest(status=status), patch.object(
+                brain.requests, "post", return_value=response(status, text)
+            ) as post:
+                actual, data = self.request("POST", "/api/avito", {"messages": HISTORY})
+                self.assertEqual(actual, status)
+                self.assertEqual(data["detail"], text)
+                post.assert_called_once()
+
+    def test_local_timeout_is_504_and_does_not_retry(self):
+        self.save_credentials()
+        with patch.object(brain.requests, "post", side_effect=requests.exceptions.ReadTimeout("read timed out")) as post:
+            status, data = self.request("POST", "/api/avito", {"messages": HISTORY})
+            self.assertEqual(status, 504)
+            self.assertIn("read timed out", data["detail"])
+            self.assertIn("HTTP-ответ не получен", data["detail"])
+            post.assert_called_once()
+
+    def test_timeout_with_response_keeps_upstream_status_and_body(self):
+        self.save_credentials()
+        error = requests.exceptions.Timeout("timeout", response=response(524, "upstream timeout\n"))
+        with patch.object(brain.requests, "post", side_effect=error):
+            self.assertEqual(self.request("POST", "/api/avito", {"messages": HISTORY}),
+                             (524, {"detail": "upstream timeout\n"}))
+
+    def test_connection_failure_and_missing_key_are_actionable(self):
+        with patch.object(brain.requests, "post") as post:
+            status, data = self.request("POST", "/api/avito", {"messages": HISTORY})
+            self.assertEqual(status, 400)
+            self.assertIn("API-ключ", data["detail"])
+            post.assert_not_called()
+        self.save_credentials()
+        with patch.object(brain.requests, "post", side_effect=requests.exceptions.ConnectionError("connection refused")):
+            status, data = self.request("POST", "/api/avito", {"messages": HISTORY})
+            self.assertEqual(status, 502)
+            self.assertIn("connection refused", data["detail"])
+
+    def test_daemon_keeps_empty_string_behavior_on_failure(self):
+        self.save_credentials()
+        with patch.object(brain.requests, "post", return_value=response(403, "denied")), patch.object(brain.time, "sleep"):
+            self.assertEqual(brain.ask_brain(HISTORY), "")
+        with patch.object(brain.requests, "post", side_effect=requests.exceptions.Timeout("timeout")) as post:
+            self.assertEqual(brain.ask_brain(HISTORY), "")
+            post.assert_called_once()
+
+    def test_empty_success_response_is_502_with_provider_body(self):
+        self.save_credentials()
+        with patch.object(brain.requests, "post", return_value=response(200, '{"choices": []}')):
+            status, data = self.request("POST", "/api/avito", {"messages": HISTORY})
+        self.assertEqual(status, 502)
+        self.assertIn('{"choices": []}', data["detail"])
+
+    def test_telegram_ids_round_trip_both_files_preserving_other_settings(self):
+        telegram = self.directory / "tg_bot" / "telegram_calc_config.json"
+        telegram.parent.mkdir()
+        telegram.write_text(json.dumps({"token": "test-token", "unrelated": True}), encoding="utf-8")
+        status, _ = self.request("POST", "/api/settings", {
+            "admin_ids": "123456789", "manager_ids": "987654321, 111222333,987654321",
+        })
+        self.assertEqual(status, 200)
+        root = self.app.cfg_read()
+        saved = json.loads(telegram.read_text(encoding="utf-8"))
+        for config in (root, saved):
+            self.assertEqual(config["admin_ids"], [123456789])
+            self.assertEqual(config["manager_ids"], [987654321, 111222333])
+        self.assertEqual(saved["token"], "test-token")
+        self.assertTrue(saved["unrelated"])
+        _, bootstrap = self.request("GET", "/api/bootstrap")
+        self.assertEqual(bootstrap["admin_ids"], root["admin_ids"])
+        self.assertEqual(bootstrap["manager_ids"], root["manager_ids"])
+        self.request("PUT", "/api/settings", {"admin_ids": [], "manager_ids": []})
+        for config in (self.app.cfg_read(), json.loads(telegram.read_text(encoding="utf-8"))):
+            self.assertEqual(config["admin_ids"], [])
+            self.assertEqual(config["manager_ids"], [])
+
+    def test_invalid_telegram_ids_do_not_write_configs(self):
+        self.app.cfg_write({"admin_ids": [123]})
+        self.assertEqual(self.request("POST", "/api/settings", {"manager_ids": "not-a-number"})[0], 400)
+        self.assertEqual(self.app.cfg_read(), {"admin_ids": [123]})
+        self.assertFalse((self.directory / "tg_bot" / "telegram_calc_config.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

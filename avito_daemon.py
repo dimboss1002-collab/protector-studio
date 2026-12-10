@@ -266,17 +266,20 @@ def _preview_is_ours(preview: str) -> bool:
 
 
 def _chat_is_stale(card_text: str, *, now: datetime | None = None) -> bool:
-    """Skip chats whose latest visible message is older than two hours."""
+    """Skip chats older than two hours; fail closed when only a date is visible."""
     lines = [line.strip().lower() for line in (card_text or "").splitlines() if line.strip()]
     timestamps = [line for line in lines if _PREVIEW_TIME_RE.fullmatch(line)]
     if not timestamps:
         return False
     stamp = timestamps[-1]
     current = now or datetime.now()
-    if stamp == "вчера" or re.fullmatch(r"\d{1,2}\.\d{1,2}(?:\.\d{2,4})?", stamp):
+    if (
+        stamp in {"сегодня", "вчера"}
+        or re.fullmatch(r"(?:пн|вт|ср|чт|пт|сб|вс)", stamp)
+        or re.fullmatch(r"\d{1,2}\.\d{1,2}(?:\.\d{2,4})?", stamp)
+    ):
+        # Date-only labels carry no time, so their two-hour age cannot be verified.
         return True
-    if stamp == "сегодня":
-        return False
     if re.fullmatch(r"\d{1,2}:\d{2}", stamp):
         hour, minute = map(int, stamp.split(":"))
         try:
@@ -479,6 +482,11 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                     log.info(f"Chat {idx+1} ({name}): техподдержка Авито, skip (Фильтр 1)")
                     continue
 
+                # A manager handover is permanent for this chat and takes priority over previews.
+                if key in _load_handover_chats():
+                    log.info(f"Chat {idx+1} ({name}): paused for manager handover, skip")
+                    continue
+
                 if _preview_is_ours(preview):
                     if _PHONE_RE.search(preview):
                         _pause_for_handover(key, name, preview)
@@ -494,9 +502,6 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                     continue
                 if processed.get(key) == preview:
                     log.info(f"Chat {idx+1} ({name}): already processed, skip")
-                    continue
-                if key in _load_handover_chats():
-                    log.info(f"Chat {idx+1} ({name}): paused for manager handover, skip")
                     continue
 
                 try:

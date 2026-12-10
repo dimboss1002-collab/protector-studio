@@ -103,6 +103,9 @@ class HistoryTests(unittest.TestCase):
         self.assertFalse(avito._chat_is_stale("Иван\nПокраска дисков\n16:00", now=now))
         # Clock drift: timestamp slightly ahead of system time is fresh, not stale
         self.assertFalse(avito._chat_is_stale("Иван\nПокраска дисков\n17:05", now=now))
+        for date_label in ("сегодня", "вчера", "пн", "вс", "10.12", "10.12.2026"):
+            with self.subTest(date_label=date_label):
+                self.assertTrue(avito._chat_is_stale(f"Иван\nПокраска дисков\n{date_label}", now=now))
 
     def test_manager_phone_reply_is_recognized(self):
         self.assertRegex("Вы: Позвоните 8 (8352) 59-07-99", avito._PHONE_RE)
@@ -259,6 +262,13 @@ class MessageFlowTests(unittest.TestCase):
         avito.check_messages(page, {})
         self.row.click.assert_not_called()
         self.patches["_pause_for_handover"].assert_called_once()
+        self.patches["ask_brain"].assert_not_called()
+
+    def test_already_handed_over_phone_preview_is_ignored(self):
+        self.row.inner_text.return_value = "Иван\nПокраска дисков\nВы: Позвоните 8 (8352) 59-07-99"
+        self.patches["_load_handover_chats"].return_value = {"href:/profile/messenger/channel/123": {}}
+        avito.check_messages(page_with(message("Позвоните 8 (8352) 59-07-99", "outgoing")), {})
+        self.patches["_pause_for_handover"].assert_not_called()
         self.patches["ask_brain"].assert_not_called()
 
     def test_message_flow_waits_for_consecutive_fragments(self):

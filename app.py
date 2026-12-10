@@ -1,7 +1,7 @@
-﻿"""PROTECTOR вЂ” СЃС‚СѓРґРёСЏ СЂРµСЃС‚Р°РІСЂР°С†РёРё РґРёСЃРєРѕРІ Рё Р±РµСЂРµР¶РЅРѕРіРѕ С€РёРЅРѕРјРѕРЅС‚Р°Р¶Р°.
+"""PROTECTOR — студия реставрации дисков и бережного шиномонтажа.
 
-Streamlit-РїР°РЅРµР»СЊ РїСЂРёС‘РјС‰РёРєР°: AI-РєРѕРЅСЃСѓР»СЊС‚Р°РЅС‚, РєР°СЃСЃР° СЃ СЂР°СЃС‡С‘С‚РѕРј Р—Рџ,
-Р¶СѓСЂРЅР°Р» РѕРїРµСЂР°С†РёР№ Рё СЃРёРЅС…СЂРѕРЅРёР·Р°С†РёСЏ РІРµРґРѕРјРѕСЃС‚Рё СЃ Excel РЅР° РЇРЅРґРµРєСЃ Р”РёСЃРєРµ.
+Streamlit-панель приёмщика: AI-консультант, касса с расчётом ЗП,
+журнал операций и синхронизация ведомости с Excel на Яндекс Диске.
 """
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ from excel_sync import ExcelFileLockedError, ExcelSync, ExcelSyncError
 from updater import Updater
 
 st.set_page_config(
-    page_title="PROTECTOR вЂ” СЃС‚СѓРґРёСЏ РґРёСЃРєРѕРІ",
-    page_icon="рџ›ћ",
+    page_title="PROTECTOR — студия дисков",
+    page_icon="🛞",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -161,14 +161,14 @@ def make_sync() -> ExcelSync:
 def run_sync(quiet: bool = False) -> bool:
     try:
         result = make_sync().sync_all()
-        st.session_state.sync_message = ("ok", f"Excel РѕР±РЅРѕРІР»С‘РЅ: {result.path} В· СЃС‚СЂРѕРє: {result.rows}")
+        st.session_state.sync_message = ("ok", f"Excel обновлён: {result.path} · строк: {result.rows}")
         return True
     except ExcelFileLockedError as exc:
         st.session_state.sync_message = ("warn", str(exc))
     except ExcelSyncError as exc:
-        st.session_state.sync_message = ("warn", f"РЎРёРЅС…СЂРѕРЅРёР·Р°С†РёСЏ РЅРµ РІС‹РїРѕР»РЅРµРЅР°: {exc}")
-    except Exception as exc:  # noqa: BLE001 вЂ” РїРѕРєР°Р·С‹РІР°РµРј РїСЂРёС‡РёРЅСѓ РїСЂРёС‘РјС‰РёРєСѓ
-        st.session_state.sync_message = ("warn", f"РћС€РёР±РєР° СЃРёРЅС…СЂРѕРЅРёР·Р°С†РёРё: {type(exc).__name__}: {exc}")
+        st.session_state.sync_message = ("warn", f"Синхронизация не выполнена: {exc}")
+    except Exception as exc:  # noqa: BLE001 — показываем причину приёмщику
+        st.session_state.sync_message = ("warn", f"Ошибка синхронизации: {type(exc).__name__}: {exc}")
     return False
 
 
@@ -178,13 +178,13 @@ def show_sync_message() -> None:
         return
     kind, text = payload
     if kind == "ok":
-        st.success(text, icon="рџџў")
+        st.success(text, icon="🟢")
     else:
-        st.warning(text, icon="рџџ ")
+        st.warning(text, icon="🟠")
 
 
 def money_ru(value: float) -> str:
-    return f"{value:,.0f}".replace(",", " ") + " в‚Ѕ"
+    return f"{value:,.0f}".replace(",", " ") + " ₽"
 
 
 def parse_day(value: Any) -> date:
@@ -236,31 +236,31 @@ def render_stages(
 
     control = st.columns([1, 1.1, 3.4])
     count = control[0].number_input(
-        "Р­С‚Р°РїРѕРІ СЂР°Р±РѕС‚",
+        "Этапов работ",
         min_value=1,
         max_value=5,
         step=1,
         key=f"{prefix}_count",
-        help="РћРґРёРЅ Р·Р°РєР°Р· РјРѕР¶РµС‚ РІРєР»СЋС‡Р°С‚СЊ РґРѕ РїСЏС‚Рё СЌС‚Р°РїРѕРІ СЂР°Р·РЅС‹Рј РјР°СЃС‚РµСЂР°Рј",
+        help="Один заказ может включать до пяти этапов разным мастерам",
     )
     control[1].markdown(
-        f"<div class='chip' style='margin-top:1.9rem'>Р­С‚Р°РїРѕРІ: {int(count)}</div>",
+        f"<div class='chip' style='margin-top:1.9rem'>Этапов: {int(count)}</div>",
         unsafe_allow_html=True,
     )
 
     head = st.columns([1.1, 2.2, 2.2, 1.6, 1.5])
-    head[0].markdown("<span class='stage-title'>Р­С‚Р°Рї</span>", unsafe_allow_html=True)
-    head[1].markdown("<span class='stage-title'>Р’РёРґ СЂР°Р±РѕС‚С‹</span>", unsafe_allow_html=True)
-    head[2].markdown("<span class='stage-title'>РњР°СЃС‚РµСЂ</span>", unsafe_allow_html=True)
-    head[3].markdown("<span class='stage-title'>РЎСѓРјРјР° СЌС‚Р°РїР°, в‚Ѕ</span>", unsafe_allow_html=True)
-    head[4].markdown("<span class='stage-title'>Р—Рџ РјР°СЃС‚РµСЂР°</span>", unsafe_allow_html=True)
+    head[0].markdown("<span class='stage-title'>Этап</span>", unsafe_allow_html=True)
+    head[1].markdown("<span class='stage-title'>Вид работы</span>", unsafe_allow_html=True)
+    head[2].markdown("<span class='stage-title'>Мастер</span>", unsafe_allow_html=True)
+    head[3].markdown("<span class='stage-title'>Сумма этапа, ₽</span>", unsafe_allow_html=True)
+    head[4].markdown("<span class='stage-title'>ЗП мастера</span>", unsafe_allow_html=True)
 
     stages: list[dict[str, Any]] = []
     for index in range(int(count)):
         cols = st.columns([1.1, 2.2, 2.2, 1.6, 1.5])
         cols[0].markdown(f"**{index + 1}**")
         work_type = cols[1].selectbox(
-            "Р’РёРґ СЂР°Р±РѕС‚С‹",
+            "Вид работы",
             WORK_TYPES,
             key=f"{prefix}_work_{index}",
             label_visibility="collapsed",
@@ -270,19 +270,19 @@ def render_stages(
         if current_master and current_master not in options:
             options.append(current_master)
         if not options:
-            cols[2].warning("Р”РѕР±Р°РІСЊС‚Рµ РјР°СЃС‚РµСЂР° РІ СЃРїСЂР°РІРѕС‡РЅРёРєРµ")
+            cols[2].warning("Добавьте мастера в справочнике")
             master_name = ""
         else:
             if current_master not in options:
                 ss[f"{prefix}_master_{index}"] = options[0]
             master_name = cols[2].selectbox(
-                "РњР°СЃС‚РµСЂ",
+                "Мастер",
                 options,
                 key=f"{prefix}_master_{index}",
                 label_visibility="collapsed",
             )
         stage_amount = cols[3].number_input(
-            "РЎСѓРјРјР° СЌС‚Р°РїР°",
+            "Сумма этапа",
             min_value=0.0,
             step=100.0,
             format="%.2f",
@@ -295,15 +295,15 @@ def render_stages(
         auto_salary = salary_preview(salary_type, salary_rate, stage_amount)
         with cols[4]:
             manual = st.checkbox(
-                "Р’СЂСѓС‡РЅСѓСЋ",
+                "Вручную",
                 key=f"{prefix}_manual_{index}",
-                help="РџРѕРїСЂР°РІРёС‚СЊ СЃСѓРјРјСѓ Р—Рџ РјР°СЃС‚РµСЂСѓ РІСЂСѓС‡РЅСѓСЋ",
+                help="Поправить сумму ЗП мастеру вручную",
             )
             if manual:
                 if f"{prefix}_manual_amt_{index}" not in ss:
                     ss[f"{prefix}_manual_amt_{index}"] = float(auto_salary)
                 manual_amount = st.number_input(
-                    "Р—Рџ",
+                    "ЗП",
                     min_value=0.0,
                     step=100.0,
                     format="%.2f",
@@ -341,43 +341,43 @@ def stage_totals(stages: list[dict[str, Any]]) -> tuple[float, float]:
 # -------------------------------------------------------------------- sidebar
 stats = db.dashboard_stats()
 with st.sidebar:
-    st.markdown("### рџ›ћ PROTECTOR")
-    st.caption("РЎС‚СѓРґРёСЏ СЂРµСЃС‚Р°РІСЂР°С†РёРё РґРёСЃРєРѕРІ Рё Р±РµСЂРµР¶РЅРѕРіРѕ С€РёРЅРѕРјРѕРЅС‚Р°Р¶Р°")
+    st.markdown("### 🛞 PROTECTOR")
+    st.caption("Студия реставрации дисков и бережного шиномонтажа")
     if stats["sync_dirty"]:
-        st.markdown("<span class='chip warn'>в—Џ Excel Р¶РґС‘С‚ СЃРёРЅС…СЂРѕРЅРёР·Р°С†РёРё</span>", unsafe_allow_html=True)
+        st.markdown("<span class='chip warn'>● Excel ждёт синхронизации</span>", unsafe_allow_html=True)
     else:
-        st.markdown("<span class='chip ok'>в—Џ Excel СЃРёРЅС…СЂРѕРЅРёР·РёСЂРѕРІР°РЅ</span>", unsafe_allow_html=True)
+        st.markdown("<span class='chip ok'>● Excel синхронизирован</span>", unsafe_allow_html=True)
     if stats["sync_at"]:
-        st.caption(f"РџРѕСЃР»РµРґРЅСЏСЏ Р·Р°РїРёСЃСЊ: {datetime.fromisoformat(stats['sync_at']).strftime('%d.%m %H:%M')}")
-    if st.button("рџ”„ РЎРёРЅС…СЂРѕРЅРёР·РёСЂРѕРІР°С‚СЊ Excel", width="stretch", type="primary"):
+        st.caption(f"Последняя запись: {datetime.fromisoformat(stats['sync_at']).strftime('%d.%m %H:%M')}")
+    if st.button("🔄 Синхронизировать Excel", width="stretch", type="primary"):
         run_sync()
         st.rerun()
 
     st.divider()
-    st.metric("РџСЂРёС…РѕРґ СЃРµРіРѕРґРЅСЏ", money_ru(stats["today_income"]), f"{stats['today_operations']} РѕРїРµСЂР°С†РёР№")
-    st.metric("РџСЂРёС…РѕРґ Р·Р° РјРµСЃСЏС†", money_ru(stats["month_income"]), f"Р—Рџ: {money_ru(stats['month_salary'])}")
-    st.metric("РћСЃС‚Р°С‘С‚СЃСЏ СЃС‚СѓРґРёРё", money_ru(stats["month_margin"]))
+    st.metric("Приход сегодня", money_ru(stats["today_income"]), f"{stats['today_operations']} операций")
+    st.metric("Приход за месяц", money_ru(stats["month_income"]), f"ЗП: {money_ru(stats['month_salary'])}")
+    st.metric("Остаётся студии", money_ru(stats["month_margin"]))
 
     st.divider()
-    st.markdown("**Р¤РѕРЅРѕРІС‹Р№ Р±РѕС‚**")
+    st.markdown("**Фоновый бот**")
     bot_status = bot.status()
     st.markdown(
         f"<div class='side-item'>Telegram: <b>{bot_status['telegram']}</b><br>"
-        f"РђРІРёС‚Рѕ: <b>{bot_status['avito']}</b><br>"
-        f"Р’Рљ: <b>{bot_status['vk']}</b><br>"
-        f"РћР±СЂР°Р±РѕС‚Р°РЅРѕ: <b>{bot_status['telegram_handled']}</b></div>",
+        f"Авито: <b>{bot_status['avito']}</b><br>"
+        f"ВК: <b>{bot_status['vk']}</b><br>"
+        f"Обработано: <b>{bot_status['telegram_handled']}</b></div>",
         unsafe_allow_html=True,
     )
-    if st.button("в–¶пёЏ Р—Р°РїСѓСЃС‚РёС‚СЊ Р±РѕС‚Р°", width="stretch"):
+    if st.button("▶️ Запустить бота", width="stretch"):
         started = bot.start()
-        st.toast(f"РљР°РЅР°Р»С‹: {started}")
+        st.toast(f"Каналы: {started}")
     if bot_status.get("telegram_error"):
-        st.caption(f"вљ пёЏ {bot_status['telegram_error'][:120]}")
+        st.caption(f"⚠️ {bot_status['telegram_error'][:120]}")
 
     st.divider()
     st.markdown(
-        f"<div class='side-item'><b>РњСЏСЃРѕРєРѕРјР±РёРЅР°С‚СЃРєРёР№ РїСЂРѕРµР·Рґ, 14Рє1</b><br>"
-        f"Р§РµР±РѕРєСЃР°СЂС‹ В· 8 (8352) 59-07-99<br>Р“Р°СЂР°РЅС‚РёСЏ 2 РіРѕРґР°</div>",
+        f"<div class='side-item'><b>Мясокомбинатский проезд, 14к1</b><br>"
+        f"Чебоксары · 8 (8352) 59-07-99<br>Гарантия 2 года</div>",
         unsafe_allow_html=True,
     )
     st.caption(f"Excel: {config.excel_path}")
@@ -388,12 +388,12 @@ st.markdown(
 <div class="brand-bar">
   <div>
     <div class="brand-mark">PROTE<span>CTOR</span></div>
-    <div class="brand-sub">РЎС‚СѓРґРёСЏ СЂРµСЃС‚Р°РІСЂР°С†РёРё РґРёСЃРєРѕРІ Рё Р±РµСЂРµР¶РЅРѕРіРѕ С€РёРЅРѕРјРѕРЅС‚Р°Р¶Р° В· Р§РµР±РѕРєСЃР°СЂС‹</div>
+    <div class="brand-sub">Студия реставрации дисков и бережного шиномонтажа · Чебоксары</div>
   </div>
   <div class="brand-meta">
-    <div><b>РђРґСЂРµСЃ</b>РњСЏСЃРѕРєРѕРјР±РёРЅР°С‚СЃРєРёР№ РїСЂРѕРµР·Рґ, 14Рє1</div>
-    <div><b>РўРµР»РµС„РѕРЅ</b>8 (8352) 59-07-99</div>
-    <div><b>Р“Р°СЂР°РЅС‚РёСЏ</b>2 РіРѕРґР° РЅР° СЂР°Р±РѕС‚С‹</div>
+    <div><b>Адрес</b>Мясокомбинатский проезд, 14к1</div>
+    <div><b>Телефон</b>8 (8352) 59-07-99</div>
+    <div><b>Гарантия</b>2 года на работы</div>
   </div>
 </div>
 """,
@@ -402,10 +402,10 @@ st.markdown(
 
 tab_chat, tab_cash, tab_journal, tab_settings = st.tabs(
     [
-        "рџ’¬ AI-РљРѕРЅСЃСѓР»СЊС‚Р°РЅС‚ РєР»РёРµРЅС‚РѕРІ (РўРµСЃС‚ Рё Р§Р°С‚С‹)",
-        "рџ’° РљР°СЃСЃР°: РџСЂРёС…РѕРґ Рё СЂР°СЃС‡С‘С‚ Р—Рџ",
-        "рџ“Љ Р–СѓСЂРЅР°Р» РѕРїРµСЂР°С†РёР№ Рё Р—Рџ РјР°СЃС‚РµСЂРѕРІ",
-        "вљ™пёЏ РЎРїСЂР°РІРѕС‡РЅРёРєРё, РџСЂР°Р№СЃ Рё РћР±РЅРѕРІР»РµРЅРёРµ",
+        "💬 AI-Консультант клиентов (Тест и Чаты)",
+        "💰 Касса: Приход и расчёт ЗП",
+        "📊 Журнал операций и ЗП мастеров",
+        "⚙️ Справочники, Прайс и Обновление",
     ]
 )
 
@@ -414,50 +414,50 @@ masters_active = [item for item in masters_all if item["active"]] or masters_all
 price_book = PriceBook(db)
 
 # ==========================================================================
-# 1. AI-РљРћРќРЎРЈР›Р¬РўРђРќРў
+# 1. AI-КОНСУЛЬТАНТ
 # ==========================================================================
 with tab_chat:
     left, right = st.columns([0.32, 0.68], gap="large")
     with left:
-        st.subheader("Р”РёР°Р»РѕРіРё")
-        if st.button("вћ• РќРѕРІС‹Р№ РґРёР°Р»РѕРі", width="stretch", type="primary"):
+        st.subheader("Диалоги")
+        if st.button("➕ Новый диалог", width="stretch", type="primary"):
             st.session_state.chat_session = db.create_chat_session(channel="web")
             st.rerun()
         sessions = db.list_chat_sessions()
         if not sessions:
-            st.caption("РџРѕРєР° РЅРµС‚ РґРёР°Р»РѕРіРѕРІ. РќР°РїРёС€РёС‚Рµ РїРµСЂРІРѕРµ СЃРѕРѕР±С‰РµРЅРёРµ вЂ” РєР»РёРµРЅС‚ РїРѕСЏРІРёС‚СЃСЏ РІ СЃРїРёСЃРєРµ.")
+            st.caption("Пока нет диалогов. Напишите первое сообщение — клиент появится в списке.")
         for session in sessions:
-            label = f"{session['title'][:34]} В· {session['messages']}"
+            label = f"{session['title'][:34]} · {session['messages']}"
             active = st.session_state.get("chat_session") == session["id"]
             if st.button(
-                ("в—Џ " if active else "") + label,
+                ("● " if active else "") + label,
                 key=f"sess_{session['id']}",
                 width="stretch",
             ):
                 st.session_state.chat_session = session["id"]
                 st.rerun()
-            st.caption(f"{session['channel']} В· {session['updated_at'][:16].replace('T', ' ')}")
+            st.caption(f"{session['channel']} · {session['updated_at'][:16].replace('T', ' ')}")
 
         st.divider()
-        st.markdown("**Р‘С‹СЃС‚СЂС‹Рµ РІРѕРїСЂРѕСЃС‹ РґР»СЏ С‚РµСЃС‚Р°**")
+        st.markdown("**Быстрые вопросы для теста**")
         samples = [
-            "РЎРєРѕР»СЊРєРѕ СЃС‚РѕРёС‚ РїРѕРєСЂР°СЃРєР° R19 РІ РѕСЂРёРіРёРЅР°Р»?",
-            "Р•СЃС‚СЊ Р·Р°РґРёСЂС‹ РЅР° R17, С‡С‚Рѕ РїРѕСЃРѕРІРµС‚СѓРµС‚Рµ?",
-            "РќСѓР¶РµРЅ С€РёРЅРѕРјРѕРЅС‚Р°Р¶ РЅР° РєСЂРѕСЃСЃРѕРІРµСЂ R18",
+            "Сколько стоит покраска R19 в оригинал?",
+            "Есть задиры на R17, что посоветуете?",
+            "Нужен шиномонтаж на кроссовер R18",
         ]
         for sample in samples:
             if st.button(sample, key=f"sample_{abs(hash(sample))}", width="stretch"):
                 st.session_state.test_message = sample
                 st.rerun()
         st.caption(
-            f"Р РµР¶РёРј: {'рџџў live В· ' + str(config.get('ai.active_provider')) if consultant.is_live else 'рџџЎ РґРµРјРѕ (РєР»СЋС‡ AI РЅРµ Р·Р°РґР°РЅ)'}"
+            f"Режим: {'🟢 live · ' + str(config.get('ai.active_provider')) if consultant.is_live else '🟡 демо (ключ AI не задан)'}"
         )
 
     with right:
-        st.subheader("РџРµСЂРµРїРёСЃРєР° СЃ РєР»РёРµРЅС‚РѕРј")
+        st.subheader("Переписка с клиентом")
         st.markdown(
-            "<div class='section-note'>РљРѕРЅСЃСѓР»СЊС‚Р°РЅС‚ Р·РЅР°РµС‚ Р°РєС‚СѓР°Р»СЊРЅС‹Р№ РїСЂР°Р№СЃ РёР· Р±Р°Р·С‹, "
-            "СѓС‚РѕС‡РЅСЏРµС‚ СЂР°РґРёСѓСЃ Рё СЃРѕСЃС‚РѕСЏРЅРёРµ РґРёСЃРєРѕРІ, СЃРѕС…СЂР°РЅСЏРµС‚ Р·Р°СЏРІРєСѓ Рё РѕС‚РїСЂР°РІР»СЏРµС‚ РµС‘ РІ Telegram.</div>",
+            "<div class='section-note'>Консультант знает актуальный прайс из базы, "
+            "уточняет радиус и состояние дисков, сохраняет заявку и отправляет её в Telegram.</div>",
             unsafe_allow_html=True,
         )
         if not st.session_state.get("chat_session"):
@@ -468,13 +468,13 @@ with tab_chat:
         with chat_box:
             if not messages:
                 st.chat_message("assistant").markdown(
-                    "Р—РґСЂР°РІСЃС‚РІСѓР№С‚Рµ! Р­С‚Рѕ PROTECTOR вЂ” РІРµСЂРЅС‘Рј РґРёСЃРєР°Рј Р·Р°РІРѕРґСЃРєРѕР№ РІРёРґ. "
-                    "РџРѕРґСЃРєР°Р¶РёС‚Рµ СЂР°РґРёСѓСЃ Рё С‡С‚Рѕ РЅСѓР¶РЅРѕ СЃРґРµР»Р°С‚СЊ: РїРѕРєСЂР°СЃРєР°, РїСЂРѕС‚РѕС‡РєР°, РїСЂР°РІРєР° РёР»Рё С€РёРЅРѕРјРѕРЅС‚Р°Р¶?"
+                    "Здравствуйте! Это PROTECTOR — вернём дискам заводской вид. "
+                    "Подскажите радиус и что нужно сделать: покраска, проточка, правка или шиномонтаж?"
                 )
             for message in messages:
                 with st.chat_message(message["role"]):
                     st.markdown(message["content"])
-        prompt = st.chat_input("РЎРѕРѕР±С‰РµРЅРёРµ РєР»РёРµРЅС‚Р°вЂ¦")
+        prompt = st.chat_input("Сообщение клиента…")
         if st.session_state.test_message:
             prompt = st.session_state.test_message
             st.session_state.test_message = ""
@@ -483,7 +483,7 @@ with tab_chat:
             history = db.chat_history_for_ai(session_id, limit=16)
             if history and history[-1]["content"] == prompt:
                 history = history[:-1]
-            with st.spinner("РџСЂРёС‘РјС‰РёРє РїРµС‡Р°С‚Р°РµС‚вЂ¦"):
+            with st.spinner("Приёмщик печатает…"):
                 reply = consultant.answer(history, prompt)
             db.add_chat_message(session_id, "assistant", reply.text)
             if reply.booking:
@@ -506,122 +506,122 @@ with tab_chat:
         if st.session_state.get("last_booking"):
             booking_id, ok, error = st.session_state.last_booking
             if ok:
-                st.success(f"Р—Р°СЏРІРєР° в„–{booking_id} СЃРѕС…СЂР°РЅРµРЅР° Рё РѕС‚РїСЂР°РІР»РµРЅР° РІ Telegram.", icon="вњ…")
+                st.success(f"Заявка №{booking_id} сохранена и отправлена в Telegram.", icon="✅")
             else:
                 st.info(
-                    f"Р—Р°СЏРІРєР° в„–{booking_id} СЃРѕС…СЂР°РЅРµРЅР° Р»РѕРєР°Р»СЊРЅРѕ. РЈРІРµРґРѕРјР»РµРЅРёРµ РЅРµ РѕС‚РїСЂР°РІР»РµРЅРѕ: {error}",
-                    icon="рџ“ќ",
+                    f"Заявка №{booking_id} сохранена локально. Уведомление не отправлено: {error}",
+                    icon="📝",
                 )
         if st.session_state.get("last_ai_error"):
-            st.caption(f"AI-С€Р»СЋР· РЅРµРґРѕСЃС‚СѓРїРµРЅ, РѕС‚РІРµС‚РёР» РІСЃС‚СЂРѕРµРЅРЅС‹Р№ СЃС†РµРЅР°СЂРёР№: {st.session_state.last_ai_error}")
+            st.caption(f"AI-шлюз недоступен, ответил встроенный сценарий: {st.session_state.last_ai_error}")
 
-        with st.expander("рџ§Є РџР°СЂР°РјРµС‚СЂС‹ AI-С€Р»СЋР·Р°"):
+        with st.expander("🧪 Параметры AI-шлюза"):
             st.write(
                 {
-                    "РџСЂРѕРІР°Р№РґРµСЂ": config.get("ai.active_provider"),
+                    "Провайдер": config.get("ai.active_provider"),
                     "Base URL": config.provider().get("base_url"),
-                    "РњРѕРґРµР»СЊ": config.provider().get("model"),
-                    "РўРµРјРїРµСЂР°С‚СѓСЂР°": config.get("ai.temperature"),
-                    "РљР»СЋС‡ Р·Р°РґР°РЅ": consultant.is_live,
+                    "Модель": config.provider().get("model"),
+                    "Температура": config.get("ai.temperature"),
+                    "Ключ задан": consultant.is_live,
                 }
             )
-            st.caption("РљР»СЋС‡Рё Рё РјРѕРґРµР»Рё РјРµРЅСЏСЋС‚СЃСЏ РІРѕ РІРєР»Р°РґРєРµ В«вљ™пёЏ РЎРїСЂР°РІРѕС‡РЅРёРєРё, РџСЂР°Р№СЃ Рё РћР±РЅРѕРІР»РµРЅРёРµВ».")
+            st.caption("Ключи и модели меняются во вкладке «⚙️ Справочники, Прайс и Обновление».")
 
-        with st.expander("рџ†• РџРѕСЃР»РµРґРЅРёРµ Р·Р°СЏРІРєРё"):
+        with st.expander("🆕 Последние заявки"):
             bookings = db.list_bookings(limit=8)
             if not bookings:
-                st.caption("РџРѕРєР° РЅРµС‚ Р·Р°СЏРІРѕРє РёР· С‡Р°С‚Р°.")
+                st.caption("Пока нет заявок из чата.")
             for item in bookings:
-                status = "вњ… СѓРІРµРґРѕРјР»РµРЅРѕ" if item["notified"] else "рџ“ќ Р»РѕРєР°Р»СЊРЅРѕ"
+                status = "✅ уведомлено" if item["notified"] else "📝 локально"
                 st.markdown(
-                    f"**в„–{item['id']} В· {item['name'] or 'Р±РµР· РёРјРµРЅРё'}** В· {item['phone'] or 'вЂ”'}  \n"
-                    f"{item['service']} {item['radius']} В· {item['created_at'][:16].replace('T', ' ')} В· {status}"
+                    f"**№{item['id']} · {item['name'] or 'без имени'}** · {item['phone'] or '—'}  \n"
+                    f"{item['service']} {item['radius']} · {item['created_at'][:16].replace('T', ' ')} · {status}"
                 )
 
 # ==========================================================================
-# 2. РљРђРЎРЎРђ
+# 2. КАССА
 # ==========================================================================
 with tab_cash:
-    st.subheader("РџСЂРёС…РѕРґ РѕС‚ РєР»РёРµРЅС‚Р°")
+    st.subheader("Приход от клиента")
     st.markdown(
-        "<div class='section-note'>Р—Р°РїРѕР»РЅРёС‚Рµ РґР°РЅРЅС‹Рµ Р·Р°РєР°Р·Р°, СЂР°СЃРїСЂРµРґРµР»РёС‚Рµ СЂР°Р±РѕС‚С‹ РїРѕ РјР°СЃС‚РµСЂР°Рј вЂ” "
-        "Р—Рџ РїРѕСЃС‡РёС‚Р°РµС‚СЃСЏ Р°РІС‚РѕРјР°С‚РёС‡РµСЃРєРё РїРѕ СЃС‚Р°РІРєРµ РёР· СЃРїСЂР°РІРѕС‡РЅРёРєР°. РЎСѓРјРјСѓ РјРѕР¶РЅРѕ РїРѕРїСЂР°РІРёС‚СЊ РІСЂСѓС‡РЅСѓСЋ.</div>",
+        "<div class='section-note'>Заполните данные заказа, распределите работы по мастерам — "
+        "ЗП посчитается автоматически по ставке из справочника. Сумму можно поправить вручную.</div>",
         unsafe_allow_html=True,
     )
     cash_left, cash_right = st.columns([0.58, 0.42], gap="large")
     with cash_left:
         with st.container(border=True):
             row1 = st.columns([1, 1.2])
-            cash_date = row1[0].date_input("Р”Р°С‚Р° РѕРїРµСЂР°С†РёРё", value=date.today(), key="cash_date")
-            payment = row1[1].selectbox("РЎРїРѕСЃРѕР± РѕРїР»Р°С‚С‹", PAYMENT_METHODS, key="cash_payment")
+            cash_date = row1[0].date_input("Дата операции", value=date.today(), key="cash_date")
+            payment = row1[1].selectbox("Способ оплаты", PAYMENT_METHODS, key="cash_payment")
             row2 = st.columns([1, 1])
-            client = row2[0].text_input("РљР»РёРµРЅС‚", placeholder="РЎРµСЂРіРµР№", key="cash_client")
-            car = row2[1].text_input("РђРІС‚РѕРјРѕР±РёР»СЊ", placeholder="Suzuki Vitara, R19", key="cash_car")
+            client = row2[0].text_input("Клиент", placeholder="Сергей", key="cash_client")
+            car = row2[1].text_input("Автомобиль", placeholder="Suzuki Vitara, R19", key="cash_car")
             order_description = st.text_input(
-                "РћРїРёСЃР°РЅРёРµ Р·Р°РєР°Р·Р°",
-                placeholder="Р”РёСЃРєРё R19, Р°РІСЃС‚СЂРёР№СЃРєРѕРµ СЃРµСЂРµР±СЂРѕ, СЂРµРјРѕРЅС‚ СЃРєРѕР»Р°",
+                "Описание заказа",
+                placeholder="Диски R19, австрийское серебро, ремонт скола",
                 key="cash_order",
             )
             row3 = st.columns([1, 1.4])
             amount = row3[0].number_input(
-                "РЎСѓРјРјР° РїСЂРёС…РѕРґР°, в‚Ѕ",
+                "Сумма прихода, ₽",
                 min_value=0.0,
                 step=500.0,
                 format="%.2f",
                 key="cash_amount",
             )
             comment = row3[1].text_input(
-                "РљРѕРјРјРµРЅС‚Р°СЂРёР№ РїСЂРёС‘РјС‰РёРєР°", placeholder="РџСЂРµРґРѕРїР»Р°С‚Р° 50%", key="cash_comment"
+                "Комментарий приёмщика", placeholder="Предоплата 50%", key="cash_comment"
             )
 
     with cash_right:
         with st.container(border=True):
-            st.markdown("**Р Р°Р±РѕС‚С‹ РїРѕ РјР°СЃС‚РµСЂР°Рј**")
+            st.markdown("**Работы по мастерам**")
             st.caption(
-                "РЎСѓРјРјР° СЌС‚Р°РїР° вЂ” Р±Р°Р·Р° РґР»СЏ РїСЂРѕС†РµРЅС‚Р°. РљРЅРѕРїРєРё РЅРёР¶Рµ Р±С‹СЃС‚СЂРѕ СЂР°Р·РЅРµСЃСѓС‚ "
-                "РїСЂРёС…РѕРґ РїРѕ СЌС‚Р°РїР°Рј, РґР°Р»СЊС€Рµ РїРѕРїСЂР°РІСЊС‚Рµ РІСЂСѓС‡РЅСѓСЋ."
+                "Сумма этапа — база для процента. Кнопки ниже быстро разнесут "
+                "приход по этапам, дальше поправьте вручную."
             )
             top = st.columns(2)
-            if top[0].button("вљ–пёЏ РџРѕСЂРѕРІРЅСѓ", width="stretch"):
+            if top[0].button("⚖️ Поровну", width="stretch"):
                 share = round(float(amount) / max(1, int(st.session_state.get("cash_count", 1))), 2)
                 for index in range(5):
                     st.session_state[f"cash_amount_{index}"] = share if index < int(
                         st.session_state.get("cash_count", 1)
                     ) else 0.0
                 st.rerun()
-            if top[1].button("рџЋЇ Р’СЃС‘ РЅР° 1-Р№ СЌС‚Р°Рї", width="stretch"):
+            if top[1].button("🎯 Всё на 1-й этап", width="stretch"):
                 for index in range(5):
                     st.session_state[f"cash_amount_{index}"] = float(amount) if index == 0 else 0.0
                 st.rerun()
             st.caption(
-                "Р—Рџ СЃС‡РёС‚Р°РµС‚СЃСЏ РїРѕ СЃС‚Р°РІРєРµ РјР°СЃС‚РµСЂР° РёР· СЃРїСЂР°РІРѕС‡РЅРёРєР°: РїСЂРѕС†РµРЅС‚ РѕС‚ СЃСѓРјРјС‹ СЌС‚Р°РїР° "
-                "РёР»Рё С„РёРєСЃРёСЂРѕРІР°РЅРЅР°СЏ СЃСѓРјРјР° Р·Р° СЌС‚Р°Рї."
+                "ЗП считается по ставке мастера из справочника: процент от суммы этапа "
+                "или фиксированная сумма за этап."
             )
 
-    st.markdown("##### Р Р°СЃРїСЂРµРґРµР»РµРЅРёРµ СЂР°Р±РѕС‚")
+    st.markdown("##### Распределение работ")
     stages = render_stages("cash", masters_active)
     stage_sum, salary_sum = stage_totals(stages)
     rest = float(amount) - salary_sum
     st.markdown(
-        f"<div class='total-line'><span>РЎСѓРјРјР° РїСЂРёС…РѕРґР°</span><b>{money_ru(float(amount))}</b></div>"
-        f"<div class='total-line'><span>Р Р°СЃРїСЂРµРґРµР»РµРЅРѕ РїРѕ СЌС‚Р°РїР°Рј</span><b>{money_ru(stage_sum)}</b></div>"
-        f"<div class='total-line'><span>Р—Рџ РјР°СЃС‚РµСЂР°Рј</span><b>{money_ru(salary_sum)}</b></div>"
-        f"<div class='total-line'><span>РћСЃС‚Р°С‘С‚СЃСЏ СЃС‚СѓРґРёРё</span><b>{money_ru(rest)}</b></div>",
+        f"<div class='total-line'><span>Сумма прихода</span><b>{money_ru(float(amount))}</b></div>"
+        f"<div class='total-line'><span>Распределено по этапам</span><b>{money_ru(stage_sum)}</b></div>"
+        f"<div class='total-line'><span>ЗП мастерам</span><b>{money_ru(salary_sum)}</b></div>"
+        f"<div class='total-line'><span>Остаётся студии</span><b>{money_ru(rest)}</b></div>",
         unsafe_allow_html=True,
     )
     if stage_sum > float(amount) + 0.01:
-        st.info("РЎСѓРјРјР° СЌС‚Р°РїРѕРІ Р±РѕР»СЊС€Рµ РїСЂРёС…РѕРґР° вЂ” РїСЂРѕРІРµСЂСЊС‚Рµ СЂР°СЃРїСЂРµРґРµР»РµРЅРёРµ. РЎРѕС…СЂР°РЅРёС‚СЊ РІСЃС‘ СЂР°РІРЅРѕ РјРѕР¶РЅРѕ.")
+        st.info("Сумма этапов больше прихода — проверьте распределение. Сохранить всё равно можно.")
     if stage_sum <= 0.01 and float(amount) > 0:
-        st.warning("РЎСѓРјРјС‹ СЌС‚Р°РїРѕРІ СЂР°РІРЅС‹ РЅСѓР»СЋ: РїСЂРѕС†РµРЅС‚РЅР°СЏ Р—Рџ Р±СѓРґРµС‚ РЅСѓР»РµРІРѕР№. РќР°Р¶РјРёС‚Рµ В«Р’СЃС‘ РЅР° 1-Р№В».")
+        st.warning("Суммы этапов равны нулю: процентная ЗП будет нулевой. Нажмите «Всё на 1-й».")
 
     action = st.columns([1.1, 1, 1.2])
     save_clicked = action[0].button(
-        "вњ… РџСЂРѕРІРµСЃС‚Рё РїСЂРёС…РѕРґ Рё Р·Р°РїРёСЃР°С‚СЊ РІ С‚Р°Р±Р»РёС†Сѓ",
+        "Провести приход и записать в таблицу",
         type="primary",
         width="stretch",
     )
-    sync_only = action[1].button("рџ”„ РўРѕР»СЊРєРѕ Excel", width="stretch")
-    if action[2].button("рџ§№ РћС‡РёСЃС‚РёС‚СЊ С„РѕСЂРјСѓ", width="stretch"):
+    sync_only = action[1].button("🔄 Только Excel", width="stretch")
+    if action[2].button("🧹 Очистить форму", width="stretch"):
         for key in list(st.session_state.keys()):
             if key.startswith("cash_"):
                 st.session_state.pop(key, None)
@@ -633,12 +633,12 @@ with tab_cash:
     if save_clicked:
         try:
             if not client.strip():
-                raise ValueError("РЈРєР°Р¶РёС‚Рµ РєР»РёРµРЅС‚Р°")
+                raise ValueError("Укажите клиента")
             if float(amount) <= 0:
-                raise ValueError("РЎСѓРјРјР° РїСЂРёС…РѕРґР° РґРѕР»Р¶РЅР° Р±С‹С‚СЊ Р±РѕР»СЊС€Рµ РЅСѓР»СЏ")
+                raise ValueError("Сумма прихода должна быть больше нуля")
             for index, stage in enumerate(stages):
                 if not stage["master_name"]:
-                    raise ValueError(f"Р”Р»СЏ СЌС‚Р°РїР° {index + 1} РЅРµ РІС‹Р±СЂР°РЅ РјР°СЃС‚РµСЂ")
+                    raise ValueError(f"Для этапа {index + 1} не выбран мастер")
             operation = db.create_operation(
                 date=cash_date,
                 client=client,
@@ -655,62 +655,62 @@ with tab_cash:
                 if key.startswith("cash_"):
                     st.session_state.pop(key, None)
             st.session_state.flash = (
-                f"РћРїРµСЂР°С†РёСЏ {operation['operation_id']} РїСЂРѕРІРµРґРµРЅР°. "
-                + ("Excel РѕР±РЅРѕРІР»С‘РЅ." if synced else "Excel РѕР±РЅРѕРІРёС‚СЃСЏ РїРѕСЃР»Рµ Р·Р°РєСЂС‹С‚РёСЏ С„Р°Р№Р»Р° РІ Excel.")
+                f"Операция {operation['operation_id']} проведена. "
+                + ("Excel обновлён." if synced else "Excel обновится после закрытия файла в Excel.")
             )
             st.rerun()
         except (ValueError, KeyError) as exc:
-            st.error(f"РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕС…СЂР°РЅРёС‚СЊ: {exc}")
+            st.error(f"Не удалось сохранить: {exc}")
         except Exception as exc:  # noqa: BLE001
-            st.error(f"РћС€РёР±РєР° Р±Р°Р·С‹ РґР°РЅРЅС‹С…: {type(exc).__name__}: {exc}")
+            st.error(f"Ошибка базы данных: {type(exc).__name__}: {exc}")
 
 # ==========================================================================
-# 3. Р–РЈР РќРђР›
+# 3. ЖУРНАЛ
 # ==========================================================================
 with tab_journal:
-    st.subheader("Р–СѓСЂРЅР°Р» РѕРїРµСЂР°С†РёР№ Рё Р·Р°СЂРїР»Р°С‚")
+    st.subheader("Журнал операций и зарплат")
     presets = {
-        "РЎРµРіРѕРґРЅСЏ": (date.today(), date.today()),
-        "7 РґРЅРµР№": (date.today() - timedelta(days=6), date.today()),
-        "РўРµРєСѓС‰РёР№ РјРµСЃСЏС†": (date.fromisoformat(month_start_iso()), date.today()),
-        "РџСЂРѕС€Р»С‹Р№ РјРµСЃСЏС†": (
+        "Сегодня": (date.today(), date.today()),
+        "7 дней": (date.today() - timedelta(days=6), date.today()),
+        "Текущий месяц": (date.fromisoformat(month_start_iso()), date.today()),
+        "Прошлый месяц": (
             (date.today().replace(day=1) - timedelta(days=1)).replace(day=1),
             date.today().replace(day=1) - timedelta(days=1),
         ),
-        "РЎРІРѕРё РґР°С‚С‹": None,
+        "Свои даты": None,
     }
     filter_row = st.columns([1.3, 1.2, 1.2, 1.8])
-    preset = filter_row[0].selectbox("РџРµСЂРёРѕРґ", list(presets), index=2, key="journal_preset")
+    preset = filter_row[0].selectbox("Период", list(presets), index=2, key="journal_preset")
     if presets[preset] is None:
         start_date = filter_row[1].date_input(
-            "РЎ", value=date.fromisoformat(month_start_iso()), key="journal_start"
+            "С", value=date.fromisoformat(month_start_iso()), key="journal_start"
         )
-        end_date = filter_row[2].date_input("РџРѕ", value=date.today(), key="journal_end")
+        end_date = filter_row[2].date_input("По", value=date.today(), key="journal_end")
     else:
         start_date, end_date = presets[preset]
-        filter_row[1].date_input("РЎ", value=start_date, key="journal_start_view", disabled=True)
-        filter_row[2].date_input("РџРѕ", value=end_date, key="journal_end_view", disabled=True)
+        filter_row[1].date_input("С", value=start_date, key="journal_start_view", disabled=True)
+        filter_row[2].date_input("По", value=end_date, key="journal_end_view", disabled=True)
     search = filter_row[3].text_input(
-        "РџРѕРёСЃРє РїРѕ РєР»РёРµРЅС‚Сѓ, Р°РІС‚Рѕ РёР»Рё РЅРѕРјРµСЂСѓ", placeholder="РЎРµСЂРіРµР№, Suzuki, OP-", key="journal_search"
+        "Поиск по клиенту, авто или номеру", placeholder="Сергей, Suzuki, OP-", key="journal_search"
     )
 
     summary = db.summary(start_date, end_date)
     metric_cols = st.columns(4)
-    metric_cols[0].metric("РџСЂРёС…РѕРґ", money_ru(summary["income_total"]), f"{summary['operations']} РѕРїРµСЂР°С†РёР№")
-    metric_cols[1].metric("РќР°С‡РёСЃР»РµРЅРѕ Р—Рџ", money_ru(summary["salary_total"]), f"{summary['salary_entries']} РЅР°С‡РёСЃР»РµРЅРёР№")
-    metric_cols[2].metric("РњР°СЂР¶Р°", money_ru(summary["margin"]))
-    metric_cols[3].metric("РЎСЂРµРґРЅРёР№ С‡РµРє", money_ru(summary["average_check"]))
+    metric_cols[0].metric("Приход", money_ru(summary["income_total"]), f"{summary['operations']} операций")
+    metric_cols[1].metric("Начислено ЗП", money_ru(summary["salary_total"]), f"{summary['salary_entries']} начислений")
+    metric_cols[2].metric("Маржа", money_ru(summary["margin"]))
+    metric_cols[3].metric("Средний чек", money_ru(summary["average_check"]))
 
     chart_cols = st.columns(2)
     with chart_cols[0]:
-        st.markdown("**РџРѕ СЃРїРѕСЃРѕР±Р°Рј РѕРїР»Р°С‚С‹**")
+        st.markdown("**По способам оплаты**")
         if summary["by_payment"]:
             payment_df = pd.DataFrame(
                 [
                     {
-                        "РЎРїРѕСЃРѕР±": item["payment_method"],
-                        "РЎСѓРјРјР°": float(item["total"]),
-                        "РћРїРµСЂР°С†РёР№": item["operations"],
+                        "Способ": item["payment_method"],
+                        "Сумма": float(item["total"]),
+                        "Операций": item["operations"],
                     }
                     for item in summary["by_payment"]
                 ]
@@ -719,16 +719,16 @@ with tab_journal:
                 payment_df,
                 width="stretch",
                 hide_index=True,
-                column_config={"РЎСѓРјРјР°": st.column_config.NumberColumn(format="%d в‚Ѕ")},
+                column_config={"Сумма": st.column_config.NumberColumn(format="%d ₽")},
             )
         else:
-            st.caption("РќРµС‚ РїСЂРёС…РѕРґРѕРІ Р·Р° РїРµСЂРёРѕРґ.")
+            st.caption("Нет приходов за период.")
     with chart_cols[1]:
-        st.markdown("**Р—Рџ РїРѕ РјР°СЃС‚РµСЂР°Рј**")
+        st.markdown("**ЗП по мастерам**")
         if summary["by_master"]:
             master_df = pd.DataFrame(
                 [
-                    {"РњР°СЃС‚РµСЂ": item["master_name"], "Р—Рџ": float(item["total"]), "РќР°С‡РёСЃР»РµРЅРёР№": item["entries"]}
+                    {"Мастер": item["master_name"], "ЗП": float(item["total"]), "Начислений": item["entries"]}
                     for item in summary["by_master"]
                 ]
             )
@@ -736,41 +736,41 @@ with tab_journal:
                 master_df,
                 width="stretch",
                 hide_index=True,
-                column_config={"Р—Рџ": st.column_config.NumberColumn(format="%d в‚Ѕ")},
+                column_config={"ЗП": st.column_config.NumberColumn(format="%d ₽")},
             )
         else:
-            st.caption("РќРµС‚ РЅР°С‡РёСЃР»РµРЅРёР№ Р·Р° РїРµСЂРёРѕРґ.")
+            st.caption("Нет начислений за период.")
 
     st.divider()
     operations = db.list_operations(start_date, end_date, search=search)
-    st.markdown(f"**РћРїРµСЂР°С†РёРё Р·Р° РїРµСЂРёРѕРґ: {len(operations)}**")
+    st.markdown(f"**Операции за период: {len(operations)}**")
     if not operations:
-        st.info("Р—Р° РІС‹Р±СЂР°РЅРЅС‹Р№ РїРµСЂРёРѕРґ РѕРїРµСЂР°С†РёР№ РЅРµС‚. РџСЂРѕРІРµРґРёС‚Рµ РїСЂРёС…РѕРґ РІРѕ РІРєР»Р°РґРєРµ В«РљР°СЃСЃР°В».")
+        st.info("За выбранный период операций нет. Проведите приход во вкладке «Касса».")
 
     for operation in operations:
         salary_total = sum(float(item["amount"]) for item in operation["salaries"])
         title = (
-            f"{operation['date'][8:10]}.{operation['date'][5:7]} В· {operation['client']} В· "
-            f"{money_ru(float(operation['amount']))} В· Р—Рџ {money_ru(salary_total)} В· {operation['operation_id']}"
+            f"{operation['date'][8:10]}.{operation['date'][5:7]} · {operation['client']} · "
+            f"{money_ru(float(operation['amount']))} · ЗП {money_ru(salary_total)} · {operation['operation_id']}"
         )
         with st.expander(title):
             info_cols = st.columns([1, 1, 1, 1])
-            info_cols[0].markdown(f"**РљР»РёРµРЅС‚**  \n{operation['client']}")
-            info_cols[1].markdown(f"**РђРІС‚РѕРјРѕР±РёР»СЊ**  \n{operation['car'] or 'вЂ”'}")
-            info_cols[2].markdown(f"**РћРїР»Р°С‚Р°**  \n{operation['payment_method']}")
-            info_cols[3].markdown(f"**РљРѕРјРјРµРЅС‚Р°СЂРёР№**  \n{operation['comment'] or 'вЂ”'}")
+            info_cols[0].markdown(f"**Клиент**  \n{operation['client']}")
+            info_cols[1].markdown(f"**Автомобиль**  \n{operation['car'] or '—'}")
+            info_cols[2].markdown(f"**Оплата**  \n{operation['payment_method']}")
+            info_cols[3].markdown(f"**Комментарий**  \n{operation['comment'] or '—'}")
             st.caption(operation["order_description"])
 
             edit_key = f"edit_{operation['operation_id']}"
             if st.session_state.get("journal_edit") == operation["operation_id"]:
                 with st.container(border=True):
-                    st.markdown("#### Р РµРґР°РєС‚РёСЂРѕРІР°РЅРёРµ РѕРїРµСЂР°С†РёРё")
+                    st.markdown("#### Редактирование операции")
                     edit_cols = st.columns([1, 1, 1])
                     new_date = edit_cols[0].date_input(
-                        "Р”Р°С‚Р°", value=parse_day(operation["date"]), key=f"{edit_key}_date"
+                        "Дата", value=parse_day(operation["date"]), key=f"{edit_key}_date"
                     )
                     new_payment = edit_cols[1].selectbox(
-                        "РЎРїРѕСЃРѕР± РѕРїР»Р°С‚С‹",
+                        "Способ оплаты",
                         PAYMENT_METHODS,
                         index=PAYMENT_METHODS.index(operation["payment_method"])
                         if operation["payment_method"] in PAYMENT_METHODS
@@ -778,7 +778,7 @@ with tab_journal:
                         key=f"{edit_key}_payment",
                     )
                     new_amount = edit_cols[2].number_input(
-                        "РЎСѓРјРјР°, в‚Ѕ",
+                        "Сумма, ₽",
                         min_value=0.0,
                         step=500.0,
                         format="%.2f",
@@ -787,30 +787,30 @@ with tab_journal:
                     )
                     name_cols = st.columns(2)
                     new_client = name_cols[0].text_input(
-                        "РљР»РёРµРЅС‚", value=operation["client"], key=f"{edit_key}_client"
+                        "Клиент", value=operation["client"], key=f"{edit_key}_client"
                     )
                     new_car = name_cols[1].text_input(
-                        "РђРІС‚РѕРјРѕР±РёР»СЊ", value=operation["car"], key=f"{edit_key}_car"
+                        "Автомобиль", value=operation["car"], key=f"{edit_key}_car"
                     )
                     new_order = st.text_input(
-                        "РћРїРёСЃР°РЅРёРµ Р·Р°РєР°Р·Р°",
+                        "Описание заказа",
                         value=operation["order_description"],
                         key=f"{edit_key}_order",
                     )
                     new_comment = st.text_input(
-                        "РљРѕРјРјРµРЅС‚Р°СЂРёР№", value=operation["comment"], key=f"{edit_key}_comment"
+                        "Комментарий", value=operation["comment"], key=f"{edit_key}_comment"
                     )
                     edit_stages = render_stages(
                         edit_key, masters_active, defaults=operation["salaries"]
                     )
                     edit_sum, edit_salary = stage_totals(edit_stages)
                     st.caption(
-                        f"Р­С‚Р°РїРѕРІ: {len(edit_stages)} В· СЂР°СЃРїСЂРµРґРµР»РµРЅРѕ {money_ru(edit_sum)} В· "
-                        f"Р—Рџ {money_ru(edit_salary)}"
+                        f"Этапов: {len(edit_stages)} · распределено {money_ru(edit_sum)} · "
+                        f"ЗП {money_ru(edit_salary)}"
                     )
                     buttons = st.columns([1, 1, 1, 1])
                     if buttons[0].button(
-                        "рџ’ѕ РЎРѕС…СЂР°РЅРёС‚СЊ", type="primary", key=f"{edit_key}_save", width="stretch"
+                        "💾 Сохранить", type="primary", key=f"{edit_key}_save", width="stretch"
                     ):
                         try:
                             db.update_operation(
@@ -827,27 +827,27 @@ with tab_journal:
                             reset_stages(edit_key)
                             st.session_state.journal_edit = None
                             st.session_state.flash = (
-                                f"РћРїРµСЂР°С†РёСЏ {operation['operation_id']} РѕР±РЅРѕРІР»РµРЅР°, Excel РїРµСЂРµР·Р°РїРёСЃР°РЅ."
+                                f"Операция {operation['operation_id']} обновлена, Excel перезаписан."
                                 if run_sync()
-                                else f"РћРїРµСЂР°С†РёСЏ {operation['operation_id']} РѕР±РЅРѕРІР»РµРЅР°. Excel Р¶РґС‘С‚ СЃРёРЅС…СЂРѕРЅРёР·Р°С†РёРё."
+                                else f"Операция {operation['operation_id']} обновлена. Excel ждёт синхронизации."
                             )
                             st.rerun()
                         except Exception as exc:  # noqa: BLE001
-                            st.error(f"РќРµ СЃРѕС…СЂР°РЅРёР»РѕСЃСЊ: {type(exc).__name__}: {exc}")
-                    if buttons[1].button("в†©пёЏ РћС‚РјРµРЅР°", key=f"{edit_key}_cancel", width="stretch"):
+                            st.error(f"Не сохранилось: {type(exc).__name__}: {exc}")
+                    if buttons[1].button("↩️ Отмена", key=f"{edit_key}_cancel", width="stretch"):
                         reset_stages(edit_key)
                         st.session_state.journal_edit = None
                         st.rerun()
                     if buttons[2].button(
-                        "рџ—‘ РЈРґР°Р»РёС‚СЊ РѕРїРµСЂР°С†РёСЋ", key=f"{edit_key}_delete", width="stretch"
+                        "🗑 Удалить операцию", key=f"{edit_key}_delete", width="stretch"
                     ):
                         db.delete_operation(operation["operation_id"])
                         reset_stages(edit_key)
                         st.session_state.journal_edit = None
                         st.session_state.flash = (
-                            f"РћРїРµСЂР°С†РёСЏ {operation['operation_id']} СѓРґР°Р»РµРЅР°, Excel РїРµСЂРµР·Р°РїРёСЃР°РЅ."
+                            f"Операция {operation['operation_id']} удалена, Excel перезаписан."
                             if run_sync()
-                            else f"РћРїРµСЂР°С†РёСЏ {operation['operation_id']} СѓРґР°Р»РµРЅР°. Excel Р¶РґС‘С‚ СЃРёРЅС…СЂРѕРЅРёР·Р°С†РёРё."
+                            else f"Операция {operation['operation_id']} удалена. Excel ждёт синхронизации."
                         )
                         st.rerun()
             else:
@@ -855,16 +855,16 @@ with tab_journal:
                     stage_df = pd.DataFrame(
                         [
                             {
-                                "Р’РёРґ СЂР°Р±РѕС‚С‹": item["work_type"],
-                                "РњР°СЃС‚РµСЂ": item["master_name"],
-                                "Р‘Р°Р·Р°, в‚Ѕ": float(item["stage_amount"]),
-                                "РЎС‚Р°РІРєР°": (
+                                "Вид работы": item["work_type"],
+                                "Мастер": item["master_name"],
+                                "База, ₽": float(item["stage_amount"]),
+                                "Ставка": (
                                     f"{float(item['salary_rate']):g}%"
                                     if item["salary_type"] == "percent"
-                                    else f"С„РёРєСЃ {money_ru(float(item['salary_rate']))}"
+                                    else f"фикс {money_ru(float(item['salary_rate']))}"
                                 ),
-                                "Р—Рџ, в‚Ѕ": float(item["amount"]),
-                                "Р’СЂСѓС‡РЅСѓСЋ": "РґР°" if item["manual_override"] else "",
+                                "ЗП, ₽": float(item["amount"]),
+                                "Вручную": "да" if item["manual_override"] else "",
                             }
                             for item in operation["salaries"]
                         ]
@@ -874,74 +874,74 @@ with tab_journal:
                         width="stretch",
                         hide_index=True,
                         column_config={
-                            "Р‘Р°Р·Р°, в‚Ѕ": st.column_config.NumberColumn(format="%d в‚Ѕ"),
-                            "Р—Рџ, в‚Ѕ": st.column_config.NumberColumn(format="%d в‚Ѕ"),
+                            "База, ₽": st.column_config.NumberColumn(format="%d ₽"),
+                            "ЗП, ₽": st.column_config.NumberColumn(format="%d ₽"),
                         },
                     )
                 else:
-                    st.caption("РќРµС‚ РЅР°С‡РёСЃР»РµРЅРёР№ Р—Рџ РїРѕ СЌС‚РѕР№ РѕРїРµСЂР°С†РёРё.")
+                    st.caption("Нет начислений ЗП по этой операции.")
                 action_cols = st.columns([1, 1, 3])
                 if action_cols[0].button(
-                    "вњЏпёЏ Р РµРґР°РєС‚РёСЂРѕРІР°С‚СЊ", key=f"open_{operation['operation_id']}", width="stretch"
+                    "✏️ Редактировать", key=f"open_{operation['operation_id']}", width="stretch"
                 ):
                     reset_stages(edit_key)
                     st.session_state.journal_edit = operation["operation_id"]
                     st.rerun()
                 if action_cols[1].button(
-                    "рџ—‘ РЈРґР°Р»РёС‚СЊ", key=f"del_{operation['operation_id']}", width="stretch"
+                    "🗑 Удалить", key=f"del_{operation['operation_id']}", width="stretch"
                 ):
                     db.delete_operation(operation["operation_id"])
                     synced = run_sync()
                     st.session_state.flash = (
-                        f"РћРїРµСЂР°С†РёСЏ {operation['operation_id']} СѓРґР°Р»РµРЅР°. "
-                        + ("Excel РїРµСЂРµР·Р°РїРёСЃР°РЅ." if synced else "Excel Р¶РґС‘С‚ СЃРёРЅС…СЂРѕРЅРёР·Р°С†РёРё.")
+                        f"Операция {operation['operation_id']} удалена. "
+                        + ("Excel перезаписан." if synced else "Excel ждёт синхронизации.")
                     )
                     st.rerun()
 
 # ==========================================================================
-# 4. РЎРџР РђР’РћР§РќРРљР
+# 4. СПРАВОЧНИКИ
 # ==========================================================================
 with tab_settings:
     price_tab, masters_tab, settings_tab, excel_tab, update_tab = st.tabs(
-        ["рџ’µ РџСЂР°Р№СЃ-Р»РёСЃС‚", "рџ‘Ґ РњР°СЃС‚РµСЂР° Рё Р—Рџ", "рџ”‘ РќР°СЃС‚СЂРѕР№РєРё Рё AI", "рџ“Ѓ Excel Рё СЂРµР·РµСЂРІРЅС‹Рµ РєРѕРїРёРё", "в¬†пёЏ РћР±РЅРѕРІР»РµРЅРёРµ"]
+        ["💵 Прайс-лист", "👥 Мастера и ЗП", "🔑 Настройки и AI", "📁 Excel и резервные копии", "⬆️ Обновление"]
     )
 
     # ---------------------------------------------------------------- price
     with price_tab:
-        st.subheader("РџСЂР°Р№СЃ-Р»РёСЃС‚ СЃС‚СѓРґРёРё")
+        st.subheader("Прайс-лист студии")
         st.markdown(
-            "<div class='section-note'>Р­С‚РѕС‚ РїСЂР°Р№СЃ вЂ” РµРґРёРЅСЃС‚РІРµРЅРЅС‹Р№ РёСЃС‚РѕС‡РЅРёРє С†РµРЅ Рё РґР»СЏ РёРЅС‚РµСЂС„РµР№СЃР°, Рё РґР»СЏ AI. "
-            "РР·РјРµРЅРёС‚Рµ С†РµРЅСѓ Рё СЃРѕС…СЂР°РЅРёС‚Рµ: РєРѕРЅСЃСѓР»СЊС‚Р°РЅС‚ СЃСЂР°Р·Сѓ РЅР°С‡РЅС‘С‚ РЅР°Р·С‹РІР°С‚СЊ РЅРѕРІС‹Рµ С†РёС„СЂС‹.</div>",
+            "<div class='section-note'>Этот прайс — единственный источник цен и для интерфейса, и для AI. "
+            "Измените цену и сохраните: консультант сразу начнёт называть новые цифры.</div>",
             unsafe_allow_html=True,
         )
-        categories = ["Р’СЃРµ РєР°С‚РµРіРѕСЂРёРё"] + db.price_categories()
+        categories = ["Все категории"] + db.price_categories()
         view = st.columns([1.2, 1.6, 1.2])
-        selected_category = view[0].selectbox("РљР°С‚РµРіРѕСЂРёСЏ", categories, key="price_cat")
-        price_search = view[1].text_input("РџРѕРёСЃРє РїРѕ СѓСЃР»СѓРіРµ РёР»Рё СЂР°Р·РјРµСЂСѓ", key="price_search")
-        st.caption(f"РЎС‚СЂРѕРє РІ РїСЂР°Р№СЃРµ: {len(db.list_price_items())}")
+        selected_category = view[0].selectbox("Категория", categories, key="price_cat")
+        price_search = view[1].text_input("Поиск по услуге или размеру", key="price_search")
+        st.caption(f"Строк в прайсе: {len(db.list_price_items())}")
 
         rows = db.list_price_items(
-            None if selected_category == "Р’СЃРµ РєР°С‚РµРіРѕСЂРёРё" else selected_category,
+            None if selected_category == "Все категории" else selected_category,
             price_search or None,
         )
         price_df = pd.DataFrame(
             [
                 {
                     "id": item["id"],
-                    "РљР°С‚РµРіРѕСЂРёСЏ": item["category"],
-                    "РЈСЃР»СѓРіР°": item["service"],
-                    "Р’Р°СЂРёР°РЅС‚": item["variant"],
-                    "Р Р°Р·РјРµСЂ": item["size"],
-                    "Р¦РµРЅР°, в‚Ѕ": float(item["price"]),
-                    "РџСЂРёРїРёСЃРєР°": item["price_note"],
-                    "РћРїРёСЃР°РЅРёРµ": item["description"],
-                    "Р•Рґ.": item["unit"],
+                    "Категория": item["category"],
+                    "Услуга": item["service"],
+                    "Вариант": item["variant"],
+                    "Размер": item["size"],
+                    "Цена, ₽": float(item["price"]),
+                    "Приписка": item["price_note"],
+                    "Описание": item["description"],
+                    "Ед.": item["unit"],
                 }
                 for item in rows
             ]
         )
         if price_df.empty:
-            st.info("РќРёС‡РµРіРѕ РЅРµ РЅР°Р№РґРµРЅРѕ вЂ” РёР·РјРµРЅРёС‚Рµ С„РёР»СЊС‚СЂ РёР»Рё РґРѕР±Р°РІСЊС‚Рµ СѓСЃР»СѓРіСѓ РЅРёР¶Рµ.")
+            st.info("Ничего не найдено — измените фильтр или добавьте услугу ниже.")
         edited = st.data_editor(
             price_df,
             width="stretch",
@@ -951,13 +951,13 @@ with tab_settings:
             disabled=["id"],
             column_config={
                 "id": st.column_config.NumberColumn("ID", width="small"),
-                "Р¦РµРЅР°, в‚Ѕ": st.column_config.NumberColumn(format="%d в‚Ѕ", min_value=0, step=50),
-                "РћРїРёСЃР°РЅРёРµ": st.column_config.TextColumn(width="large"),
+                "Цена, ₽": st.column_config.NumberColumn(format="%d ₽", min_value=0, step=50),
+                "Описание": st.column_config.TextColumn(width="large"),
             },
             height=520,
         )
         save_cols = st.columns([1.1, 1.1, 2.4])
-        if save_cols[0].button("рџ’ѕ РЎРѕС…СЂР°РЅРёС‚СЊ РїСЂР°Р№СЃ", type="primary", width="stretch"):
+        if save_cols[0].button("💾 Сохранить прайс", type="primary", width="stretch"):
             original_ids = {int(item["id"]) for item in rows}
             kept_ids: set[int] = set()
             added = updated = 0
@@ -966,14 +966,14 @@ with tab_settings:
                     raw_id = row.get("id")
                     is_new = pd.isna(raw_id)
                     values = {
-                        "category": str(row.get("РљР°С‚РµРіРѕСЂРёСЏ") or "").strip(),
-                        "service": str(row.get("РЈСЃР»СѓРіР°") or "").strip(),
-                        "variant": str(row.get("Р’Р°СЂРёР°РЅС‚") or "").strip() or "вЂ”",
-                        "size": str(row.get("Р Р°Р·РјРµСЂ") or "").strip(),
-                        "price": float(row.get("Р¦РµРЅР°, в‚Ѕ") or 0),
-                        "price_note": str(row.get("РџСЂРёРїРёСЃРєР°") or "").strip(),
-                        "description": str(row.get("РћРїРёСЃР°РЅРёРµ") or "").strip(),
-                        "unit": str(row.get("Р•Рґ.") or "").strip(),
+                        "category": str(row.get("Категория") or "").strip(),
+                        "service": str(row.get("Услуга") or "").strip(),
+                        "variant": str(row.get("Вариант") or "").strip() or "—",
+                        "size": str(row.get("Размер") or "").strip(),
+                        "price": float(row.get("Цена, ₽") or 0),
+                        "price_note": str(row.get("Приписка") or "").strip(),
+                        "description": str(row.get("Описание") or "").strip(),
+                        "unit": str(row.get("Ед.") or "").strip(),
                     }
                     if not values["service"] or not values["category"]:
                         continue
@@ -989,24 +989,24 @@ with tab_settings:
                 for item_id in original_ids - kept_ids:
                     db.delete_price_item(item_id)
                     removed += 1
-                st.session_state.flash = f"РџСЂР°Р№СЃ СЃРѕС…СЂР°РЅС‘РЅ: +{added}, РёР·РјРµРЅРµРЅРѕ {updated}, СѓРґР°Р»РµРЅРѕ {removed}."
+                st.session_state.flash = f"Прайс сохранён: +{added}, изменено {updated}, удалено {removed}."
                 st.rerun()
             except Exception as exc:  # noqa: BLE001
-                st.error(f"РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕС…СЂР°РЅРёС‚СЊ РїСЂР°Р№СЃ: {type(exc).__name__}: {exc}")
-        if save_cols[1].button("в†©пёЏ РћС‚РјРµРЅРёС‚СЊ РїСЂР°РІРєРё", width="stretch"):
+                st.error(f"Не удалось сохранить прайс: {type(exc).__name__}: {exc}")
+        if save_cols[1].button("↩️ Отменить правки", width="stretch"):
             st.rerun()
-        with st.expander("вћ• Р”РѕР±Р°РІРёС‚СЊ СѓСЃР»СѓРіСѓ РІСЂСѓС‡РЅСѓСЋ"):
+        with st.expander("➕ Добавить услугу вручную"):
             with st.form("add_price_form", clear_on_submit=True):
                 form_cols = st.columns(2)
-                new_category = form_cols[0].text_input("РљР°С‚РµРіРѕСЂРёСЏ", placeholder="Р”РѕРї. СѓСЃР»СѓРіРё")
-                new_service = form_cols[0].text_input("РЈСЃР»СѓРіР°", placeholder="РџРѕР»РёСЂРѕРІРєР° РґРёСЃРєРѕРІ")
-                new_variant = form_cols[0].text_input("Р’Р°СЂРёР°РЅС‚", placeholder="РЎС‚Р°РЅРґР°СЂС‚")
-                new_size = form_cols[1].text_input("Р Р°Р·РјРµСЂ", placeholder="R19")
-                new_price = form_cols[1].number_input("Р¦РµРЅР°, в‚Ѕ", min_value=0.0, step=100.0)
-                new_unit = form_cols[1].text_input("Р•РґРёРЅРёС†Р°", placeholder="РєРѕРјРїР»РµРєС‚")
-                new_note = st.text_input("РџСЂРёРїРёСЃРєР° Рє С†РµРЅРµ", placeholder="РѕС‚")
-                new_description = st.text_area("РћРїРёСЃР°РЅРёРµ", height=80)
-                if st.form_submit_button("Р”РѕР±Р°РІРёС‚СЊ РІ РїСЂР°Р№СЃ", type="primary"):
+                new_category = form_cols[0].text_input("Категория", placeholder="Доп. услуги")
+                new_service = form_cols[0].text_input("Услуга", placeholder="Полировка дисков")
+                new_variant = form_cols[0].text_input("Вариант", placeholder="Стандарт")
+                new_size = form_cols[1].text_input("Размер", placeholder="R19")
+                new_price = form_cols[1].number_input("Цена, ₽", min_value=0.0, step=100.0)
+                new_unit = form_cols[1].text_input("Единица", placeholder="комплект")
+                new_note = st.text_input("Приписка к цене", placeholder="от")
+                new_description = st.text_area("Описание", height=80)
+                if st.form_submit_button("Добавить в прайс", type="primary"):
                     try:
                         db.add_price_item(
                             new_category,
@@ -1018,27 +1018,27 @@ with tab_settings:
                             new_description,
                             new_unit,
                         )
-                        st.session_state.flash = "РЈСЃР»СѓРіР° РґРѕР±Р°РІР»РµРЅР° РІ РїСЂР°Р№СЃ."
+                        st.session_state.flash = "Услуга добавлена в прайс."
                         st.rerun()
                     except Exception as exc:  # noqa: BLE001
-                        st.error(f"РќРµ РґРѕР±Р°РІР»РµРЅРѕ: {exc}")
+                        st.error(f"Не добавлено: {exc}")
 
     # -------------------------------------------------------------- masters
     with masters_tab:
-        st.subheader("РњР°СЃС‚РµСЂР° Рё СЃС‚Р°РІРєРё Р—Рџ")
+        st.subheader("Мастера и ставки ЗП")
         st.caption(
-            "РџСЂРѕС†РµРЅС‚ СЃС‡РёС‚Р°РµС‚СЃСЏ РѕС‚ СЃСѓРјРјС‹ СЌС‚Р°РїР°, С„РёРєСЃРёСЂРѕРІР°РЅРЅР°СЏ СЃС‚Р°РІРєР° РЅР°С‡РёСЃР»СЏРµС‚СЃСЏ Р·Р° СЌС‚Р°Рї С†РµР»РёРєРѕРј. "
-            "РњР°СЃС‚РµСЂР°, Сѓ РєРѕС‚РѕСЂРѕРіРѕ СѓР¶Рµ РµСЃС‚СЊ РЅР°С‡РёСЃР»РµРЅРёСЏ, РЅРµР»СЊР·СЏ СѓРґР°Р»РёС‚СЊ вЂ” С‚РѕР»СЊРєРѕ РѕС‚РєР»СЋС‡РёС‚СЊ."
+            "Процент считается от суммы этапа, фиксированная ставка начисляется за этап целиком. "
+            "Мастера, у которого уже есть начисления, нельзя удалить — только отключить."
         )
         masters_df = pd.DataFrame(
             [
                 {
                     "id": item["id"],
-                    "РРјСЏ": item["name"],
-                    "РЎРїРµС†РёР°Р»РёР·Р°С†РёСЏ": item["specialization"],
-                    "РўРёРї СЃС‚Р°РІРєРё": "percent" if item["salary_type"] == "percent" else "fixed",
-                    "РЎС‚Р°РІРєР°": float(item["salary_value"]),
-                    "РђРєС‚РёРІРµРЅ": bool(item["active"]),
+                    "Имя": item["name"],
+                    "Специализация": item["specialization"],
+                    "Тип ставки": "percent" if item["salary_type"] == "percent" else "fixed",
+                    "Ставка": float(item["salary_value"]),
+                    "Активен": bool(item["active"]),
                 }
                 for item in masters_all
             ]
@@ -1052,34 +1052,34 @@ with tab_settings:
             disabled=["id"],
             column_config={
                 "id": st.column_config.NumberColumn("ID", width="small"),
-                "РўРёРї СЃС‚Р°РІРєРё": st.column_config.SelectboxColumn(
-                    "РўРёРї СЃС‚Р°РІРєРё", options=["percent", "fixed"], required=True
+                "Тип ставки": st.column_config.SelectboxColumn(
+                    "Тип ставки", options=["percent", "fixed"], required=True
                 ),
-                "РЎС‚Р°РІРєР°": st.column_config.NumberColumn(
-                    "РЎС‚Р°РІРєР° (% РёР»Рё в‚Ѕ)", min_value=0.0, step=1.0, format="%.1f"
+                "Ставка": st.column_config.NumberColumn(
+                    "Ставка (% или ₽)", min_value=0.0, step=1.0, format="%.1f"
                 ),
-                "РђРєС‚РёРІРµРЅ": st.column_config.CheckboxColumn("РђРєС‚РёРІРµРЅ"),
+                "Активен": st.column_config.CheckboxColumn("Активен"),
             },
         )
         master_actions = st.columns([1.1, 1.1, 2.4])
-        if master_actions[0].button("рџ’ѕ РЎРѕС…СЂР°РЅРёС‚СЊ РјР°СЃС‚РµСЂРѕРІ", type="primary", width="stretch"):
+        if master_actions[0].button("💾 Сохранить мастеров", type="primary", width="stretch"):
             original_ids = {int(item["id"]) for item in masters_all}
             kept: set[int] = set()
             added = updated = removed = 0
             try:
                 for _, row in edited_masters.iterrows():
-                    name = str(row.get("РРјСЏ") or "").strip()
+                    name = str(row.get("Имя") or "").strip()
                     if not name:
                         continue
-                    salary_type = str(row.get("РўРёРї СЃС‚Р°РІРєРё") or "percent").strip().lower()
+                    salary_type = str(row.get("Тип ставки") or "percent").strip().lower()
                     if salary_type not in {"percent", "fixed"}:
                         salary_type = "percent"
                     values = {
                         "name": name,
-                        "specialization": str(row.get("РЎРїРµС†РёР°Р»РёР·Р°С†РёСЏ") or "").strip(),
+                        "specialization": str(row.get("Специализация") or "").strip(),
                         "salary_type": salary_type,
-                        "salary_value": float(row.get("РЎС‚Р°РІРєР°") or 0),
-                        "active": bool(row.get("РђРєС‚РёРІРµРЅ", True)),
+                        "salary_value": float(row.get("Ставка") or 0),
+                        "active": bool(row.get("Активен", True)),
                     }
                     if pd.isna(row.get("id")):
                         db.add_master(
@@ -1098,77 +1098,77 @@ with tab_settings:
                     if db.delete_master(master_id):
                         removed += 1
                 st.session_state.flash = (
-                    f"РњР°СЃС‚РµСЂР° СЃРѕС…СЂР°РЅРµРЅС‹: +{added}, РёР·РјРµРЅРµРЅРѕ {updated}, СѓРґР°Р»РµРЅРѕ {removed}. "
-                    "РћС‚РєР»СЋС‡С‘РЅРЅС‹Рµ РѕСЃС‚Р°Р»РёСЃСЊ РІ РёСЃС‚РѕСЂРёРё РЅР°С‡РёСЃР»РµРЅРёР№."
+                    f"Мастера сохранены: +{added}, изменено {updated}, удалено {removed}. "
+                    "Отключённые остались в истории начислений."
                 )
                 st.rerun()
             except Exception as exc:  # noqa: BLE001
-                st.error(f"РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕС…СЂР°РЅРёС‚СЊ: {type(exc).__name__}: {exc}")
-        if master_actions[1].button("в†©пёЏ РћС‚РјРµРЅРёС‚СЊ", width="stretch"):
+                st.error(f"Не удалось сохранить: {type(exc).__name__}: {exc}")
+        if master_actions[1].button("↩️ Отменить", width="stretch"):
             st.rerun()
 
         st.divider()
-        st.markdown("**Р‘С‹СЃС‚СЂРѕРµ РґРѕР±Р°РІР»РµРЅРёРµ РјР°СЃС‚РµСЂР°**")
+        st.markdown("**Быстрое добавление мастера**")
         with st.form("quick_master", clear_on_submit=True):
             q_cols = st.columns([1.4, 1.4, 1, 1])
-            q_name = q_cols[0].text_input("РРјСЏ")
-            q_spec = q_cols[1].text_input("РЎРїРµС†РёР°Р»РёР·Р°С†РёСЏ", placeholder="РџРѕРєСЂР°СЃРєР°")
-            q_type = q_cols[2].selectbox("РўРёРї СЃС‚Р°РІРєРё", ["percent", "fixed"])
-            q_value = q_cols[3].number_input("РЎС‚Р°РІРєР°", min_value=0.0, step=1.0)
-            if st.form_submit_button("Р”РѕР±Р°РІРёС‚СЊ РјР°СЃС‚РµСЂР°", type="primary"):
+            q_name = q_cols[0].text_input("Имя")
+            q_spec = q_cols[1].text_input("Специализация", placeholder="Покраска")
+            q_type = q_cols[2].selectbox("Тип ставки", ["percent", "fixed"])
+            q_value = q_cols[3].number_input("Ставка", min_value=0.0, step=1.0)
+            if st.form_submit_button("Добавить мастера", type="primary"):
                 try:
                     db.add_master(q_name, q_spec, q_type, q_value)
-                    st.session_state.flash = f"РњР°СЃС‚РµСЂ {q_name} РґРѕР±Р°РІР»РµРЅ."
+                    st.session_state.flash = f"Мастер {q_name} добавлен."
                     st.rerun()
                 except Exception as exc:  # noqa: BLE001
-                    st.error(f"РќРµ РґРѕР±Р°РІР»РµРЅРѕ: {exc}")
+                    st.error(f"Не добавлено: {exc}")
 
     # ------------------------------------------------------------- settings
     with settings_tab:
-        st.subheader("РќР°СЃС‚СЂРѕР№РєРё СЃС‚СѓРґРёРё Рё AI-С€Р»СЋР·Р°")
+        st.subheader("Настройки студии и AI-шлюза")
         with st.form("settings_form"):
             studio = config.get("studio", {})
-            st.markdown("**РЎС‚СѓРґРёСЏ**")
+            st.markdown("**Студия**")
             s_cols = st.columns(2)
-            s_name = s_cols[0].text_input("РќР°Р·РІР°РЅРёРµ", value=studio.get("name", "PROTECTOR"))
-            s_city = s_cols[1].text_input("Р“РѕСЂРѕРґ", value=studio.get("city", "Р§РµР±РѕРєСЃР°СЂС‹"))
+            s_name = s_cols[0].text_input("Название", value=studio.get("name", "PROTECTOR"))
+            s_city = s_cols[1].text_input("Город", value=studio.get("city", "Чебоксары"))
             s_address = s_cols[0].text_input(
-                "РђРґСЂРµСЃ", value=studio.get("address", "РњСЏСЃРѕРєРѕРјР±РёРЅР°С‚СЃРєРёР№ РїСЂРѕРµР·Рґ, 14Рє1")
+                "Адрес", value=studio.get("address", "Мясокомбинатский проезд, 14к1")
             )
-            s_phone = s_cols[1].text_input("РўРµР»РµС„РѕРЅ", value=studio.get("phone", "8 (8352) 59-07-99"))
+            s_phone = s_cols[1].text_input("Телефон", value=studio.get("phone", "8 (8352) 59-07-99"))
             s_hours = s_cols[0].text_input(
-                "Р“СЂР°С„РёРє", value=studio.get("work_hours", "Р•Р¶РµРґРЅРµРІРЅРѕ, 09:00вЂ“20:00")
+                "График", value=studio.get("work_hours", "Ежедневно, 09:00–20:00")
             )
-            s_warranty = s_cols[1].text_input("Р“Р°СЂР°РЅС‚РёСЏ", value=studio.get("warranty", "2 РіРѕРґР°"))
+            s_warranty = s_cols[1].text_input("Гарантия", value=studio.get("warranty", "2 года"))
 
-            st.markdown("**AI-РїСЂРѕРІР°Р№РґРµСЂС‹**")
+            st.markdown("**AI-провайдеры**")
             providers = config.get("ai.providers", {})
             active_provider = st.selectbox(
-                "РђРєС‚РёРІРЅС‹Р№ С€Р»СЋР·",
+                "Активный шлюз",
                 list(providers),
                 index=list(providers).index(config.get("ai.active_provider", "aitunnel"))
                 if config.get("ai.active_provider") in providers
                 else 0,
-                format_func=lambda name: f"{name} В· {providers[name].get('base_url')}",
+                format_func=lambda name: f"{name} · {providers[name].get('base_url')}",
             )
             provider_inputs: dict[str, dict[str, Any]] = {}
             for name, provider in providers.items():
-                with st.expander(f"{provider.get('title', name)} вЂ” {provider.get('base_url')}"):
+                with st.expander(f"{provider.get('title', name)} — {provider.get('base_url')}"):
                     p_cols = st.columns([1.3, 1.1])
                     api_key = p_cols[0].text_input(
-                        "API-РєР»СЋС‡",
+                        "API-ключ",
                         value=str(provider.get("api_key", "")),
                         type="password",
                         key=f"key_{name}",
                     )
                     model = p_cols[1].text_input(
-                        "РњРѕРґРµР»СЊ", value=str(provider.get("model", "")), key=f"model_{name}"
+                        "Модель", value=str(provider.get("model", "")), key=f"model_{name}"
                     )
                     base_url = p_cols[0].text_input(
                         "Base URL", value=str(provider.get("base_url", "")), key=f"url_{name}"
                     )
                     enabled = p_cols[1].checkbox(
-                        "Р’РєР»СЋС‡С‘РЅ", value=bool(provider.get("enabled", True)), key=f"enabled_{name}"
+                        "Включён", value=bool(provider.get("enabled", True)), key=f"enabled_{name}"
                     )
                     provider_inputs[name] = {
                         "title": provider.get("title", name),
@@ -1179,13 +1179,13 @@ with tab_settings:
                     }
             t_cols = st.columns(2)
             temperature = t_cols[0].slider(
-                "РўРµРјРїРµСЂР°С‚СѓСЂР°", 0.0, 1.0, float(config.get("ai.temperature", 0.35)), 0.05
+                "Температура", 0.0, 1.0, float(config.get("ai.temperature", 0.35)), 0.05
             )
             max_tokens = t_cols[1].number_input(
-                "РњР°РєСЃРёРјСѓРј С‚РѕРєРµРЅРѕРІ", 256, 4000, int(config.get("ai.max_tokens", 1200)), 64
+                "Максимум токенов", 256, 4000, int(config.get("ai.max_tokens", 1200)), 64
             )
 
-            st.markdown("**РЈРІРµРґРѕРјР»РµРЅРёСЏ Рё РєР°РЅР°Р»С‹**")
+            st.markdown("**Уведомления и каналы**")
             n_cols = st.columns(2)
             tg_token = n_cols[0].text_input(
                 "Telegram bot token",
@@ -1196,38 +1196,38 @@ with tab_settings:
                 "Telegram chat_id", value=str(config.get("telegram.admin_chat_id", ""))
             )
             avito_id = n_cols[0].text_input(
-                "РђРІРёС‚Рѕ client_id", value=str(config.get("avito.client_id", ""))
+                "Авито client_id", value=str(config.get("avito.client_id", ""))
             )
             avito_secret = n_cols[1].text_input(
-                "РђРІРёС‚Рѕ client_secret",
+                "Авито client_secret",
                 value=str(config.get("avito.client_secret", "")),
                 type="password",
             )
             avito_token = n_cols[0].text_input(
-                "РђРІРёС‚Рѕ access_token",
+                "Авито access_token",
                 value=str(config.get("avito.access_token", "")),
                 type="password",
             )
             vk_token = n_cols[1].text_input(
-                "Р’Рљ С‚РѕРєРµРЅ РіСЂСѓРїРїС‹",
+                "ВК токен группы",
                 value=str(config.get("vk.access_token", "")),
                 type="password",
             )
-            vk_group = n_cols[0].text_input("Р’Рљ group_id", value=str(config.get("vk.group_id", "")))
+            vk_group = n_cols[0].text_input("ВК group_id", value=str(config.get("vk.group_id", "")))
             vk_admin = n_cols[1].text_input(
-                "Р’Рљ admin_user_id", value=str(config.get("vk.admin_user_id", ""))
+                "ВК admin_user_id", value=str(config.get("vk.admin_user_id", ""))
             )
 
-            st.markdown("**Excel Рё РѕР±РЅРѕРІР»РµРЅРёРµ**")
+            st.markdown("**Excel и обновление**")
             e_cols = st.columns([2, 1])
             excel_path = e_cols[0].text_input(
-                "РџСѓС‚СЊ Рє Excel РЅР° РЇРЅРґРµРєСЃ Р”РёСЃРєРµ", value=str(config.get("excel_path", ""))
+                "Путь к Excel на Яндекс Диске", value=str(config.get("excel_path", ""))
             )
             update_url = e_cols[1].text_input(
-                "URL РѕР±РЅРѕРІР»РµРЅРёСЏ (latest.json)", value=str(config.get("update_url", ""))
+                "URL обновления (latest.json)", value=str(config.get("update_url", ""))
             )
 
-            if st.form_submit_button("рџ’ѕ РЎРѕС…СЂР°РЅРёС‚СЊ РЅР°СЃС‚СЂРѕР№РєРё", type="primary"):
+            if st.form_submit_button("💾 Сохранить настройки", type="primary"):
                 try:
                     payload = {
                         "studio.name": s_name,
@@ -1256,22 +1256,22 @@ with tab_settings:
                     config.save()
                     load_core.clear()
                     load_services.clear()
-                    st.session_state.flash = "РќР°СЃС‚СЂРѕР№РєРё СЃРѕС…СЂР°РЅРµРЅС‹."
+                    st.session_state.flash = "Настройки сохранены."
                     st.rerun()
                 except Exception as exc:  # noqa: BLE001
-                    st.error(f"РќРµ СЃРѕС…СЂР°РЅРµРЅРѕ: {type(exc).__name__}: {exc}")
+                    st.error(f"Не сохранено: {type(exc).__name__}: {exc}")
 
         st.divider()
-        st.markdown("**РџСЂРѕРІРµСЂРєР° Telegram**")
+        st.markdown("**Проверка Telegram**")
         t_cols = st.columns([1, 3])
-        if t_cols[0].button("РћС‚РїСЂР°РІРёС‚СЊ С‚РµСЃС‚", width="stretch"):
+        if t_cols[0].button("Отправить тест", width="stretch"):
             ok, error = send_test_notification(db, config)
             if ok:
-                st.success("РўРµСЃС‚РѕРІРѕРµ СЃРѕРѕР±С‰РµРЅРёРµ РѕС‚РїСЂР°РІР»РµРЅРѕ.")
+                st.success("Тестовое сообщение отправлено.")
             else:
-                st.warning(f"РќРµ РѕС‚РїСЂР°РІР»РµРЅРѕ: {error}")
+                st.warning(f"Не отправлено: {error}")
 
-        with st.expander("рџ“‹ РўРµРєСѓС‰РёР№ config.json (Р±РµР· СЃРµРєСЂРµС‚РѕРІ)"):
+        with st.expander("📋 Текущий config.json (без секретов)"):
             safe = config.all()
             for name, provider in (safe.get("ai", {}).get("providers") or {}).items():
                 if provider.get("api_key"):
@@ -1285,62 +1285,62 @@ with tab_settings:
 
     # ---------------------------------------------------------------- excel
     with excel_tab:
-        st.subheader("Excel-РІРµРґРѕРјРѕСЃС‚СЊ РЅР° РЇРЅРґРµРєСЃ Р”РёСЃРєРµ")
+        st.subheader("Excel-ведомость на Яндекс Диске")
         excel_path = config.excel_path
         exists = excel_path.exists()
         info_cols = st.columns([1.6, 1, 1])
-        info_cols[0].markdown(f"**РџСѓС‚СЊ**  \n`{excel_path}`")
+        info_cols[0].markdown(f"**Путь**  \n`{excel_path}`")
         info_cols[1].markdown(
-            f"**Р¤Р°Р№Р»**  \n{'СЃСѓС‰РµСЃС‚РІСѓРµС‚' if exists else 'РµС‰С‘ РЅРµ СЃРѕР·РґР°РЅ'}\n\n"
-            f"{excel_path.stat().st_size // 1024 if exists else 0} РљР‘"
+            f"**Файл**  \n{'существует' if exists else 'ещё не создан'}\n\n"
+            f"{excel_path.stat().st_size // 1024 if exists else 0} КБ"
         )
         sync_state = db.get_sync_state()
         info_cols[2].markdown(
-            f"**РЎРёРЅС…СЂРѕРЅРёР·Р°С†РёСЏ**  \n{'РѕР¶РёРґР°РµС‚' if sync_state['dirty'] else 'Р°РєС‚СѓР°Р»СЊРЅР°'}\n\n"
-            f"{(sync_state['last_sync_at'] or 'вЂ”')[:16].replace('T', ' ')}"
+            f"**Синхронизация**  \n{'ожидает' if sync_state['dirty'] else 'актуальна'}\n\n"
+            f"{(sync_state['last_sync_at'] or '—')[:16].replace('T', ' ')}"
         )
         if sync_state.get("last_error"):
             st.warning(sync_state["last_error"])
 
         excel_actions = st.columns([1.1, 1.1, 1.4])
-        if excel_actions[0].button("рџ”„ РџРµСЂРµР·Р°РїРёСЃР°С‚СЊ Excel", type="primary", width="stretch"):
+        if excel_actions[0].button("🔄 Перезаписать Excel", type="primary", width="stretch"):
             if run_sync():
                 st.rerun()
         data = make_sync().read_bytes()
         excel_actions[1].download_button(
-            "в¬‡пёЏ РЎРєР°С‡Р°С‚СЊ .xlsx",
+            "⬇️ Скачать .xlsx",
             data=data or b"",
             file_name=excel_path.name or "protector.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             width="stretch",
             disabled=not data,
         )
-        if excel_actions[2].button("рџ“‚ РћС‚РєСЂС‹С‚СЊ РїР°РїРєСѓ", width="stretch"):
+        if excel_actions[2].button("📂 Открыть папку", width="stretch"):
             try:
                 import os
 
-                os.startfile(str(excel_path.parent))  # noqa: S606 вЂ” Windows-РїСЂРёС‘РјС‰РёРє
+                os.startfile(str(excel_path.parent))  # noqa: S606 — Windows-приёмщик
             except Exception as exc:  # noqa: BLE001
-                st.caption(f"РќРµ СѓРґР°Р»РѕСЃСЊ РѕС‚РєСЂС‹С‚СЊ РїР°РїРєСѓ: {exc}")
+                st.caption(f"Не удалось открыть папку: {exc}")
 
         st.caption(
-            "Р¤Р°Р№Р» РїРµСЂРµСЃРѕР±РёСЂР°РµС‚СЃСЏ РёР· SQLite С†РµР»РёРєРѕРј: Р»РёСЃС‚С‹ В«Р’РµРґРѕРјРѕСЃС‚СЊВ», В«РџСЂРёС…РѕРґС‹В», В«Р—РџВ», В«РЎРІРѕРґРєР°В». "
-            "РџРµСЂРµРґ Р·Р°РїРёСЃСЊСЋ СЃРѕР·РґР°С‘С‚СЃСЏ СЂРµР·РµСЂРІРЅР°СЏ РєРѕРїРёСЏ, РѕС‚РєСЂС‹С‚С‹Р№ РІ Excel С„Р°Р№Р» РЅРµ РїРµСЂРµР·Р°РїРёСЃС‹РІР°РµС‚СЃСЏ."
+            "Файл пересобирается из SQLite целиком: листы «Ведомость», «Приходы», «ЗП», «Сводка». "
+            "Перед записью создаётся резервная копия, открытый в Excel файл не перезаписывается."
         )
         backups = sorted(
             config.backup_dir.glob("*.xlsx"), key=lambda item: item.stat().st_mtime, reverse=True
         )[:12]
         if backups:
-            st.markdown("**Р РµР·РµСЂРІРЅС‹Рµ РєРѕРїРёРё**")
+            st.markdown("**Резервные копии**")
             st.dataframe(
                 pd.DataFrame(
                     [
                         {
-                            "Р¤Р°Р№Р»": item.name,
-                            "РР·РјРµРЅС‘РЅ": datetime.fromtimestamp(item.stat().st_mtime).strftime(
+                            "Файл": item.name,
+                            "Изменён": datetime.fromtimestamp(item.stat().st_mtime).strftime(
                                 "%d.%m.%Y %H:%M"
                             ),
-                            "РљР‘": item.stat().st_size // 1024,
+                            "КБ": item.stat().st_size // 1024,
                         }
                         for item in backups
                     ]
@@ -1349,40 +1349,40 @@ with tab_settings:
                 hide_index=True,
             )
         else:
-            st.caption("Р РµР·РµСЂРІРЅС‹С… РєРѕРїРёР№ РїРѕРєР° РЅРµС‚ вЂ” РѕРЅРё РїРѕСЏРІСЏС‚СЃСЏ РїСЂРё РїРµСЂРІРѕР№ Р·Р°РїРёСЃРё.")
+            st.caption("Резервных копий пока нет — они появятся при первой записи.")
 
     # --------------------------------------------------------------- update
     with update_tab:
-        st.subheader("РћР±РЅРѕРІР»РµРЅРёРµ РїСЂРёР»РѕР¶РµРЅРёСЏ")
+        st.subheader("Обновление приложения")
         st.caption(
-            "РџСЂРёР»РѕР¶РµРЅРёРµ РїСЂРѕРІРµСЂСЏРµС‚ РјР°РЅРёС„РµСЃС‚ РїРѕ update_url, СЃРєР°С‡РёРІР°РµС‚ ZIP СЃ РЅРѕРІРѕР№ РІРµСЂСЃРёРµР№ Рё "
-            "Р±РµСЂРµР¶РЅРѕ СЂР°СЃРїР°РєРѕРІС‹РІР°РµС‚ РµРіРѕ РїРѕРІРµСЂС… РєРѕРґР°. config.json, Р±Р°Р·Р° Рё Excel РЅРµ Р·Р°С‚СЂР°РіРёРІР°СЋС‚СЃСЏ."
+            "Приложение проверяет манифест по update_url, скачивает ZIP с новой версией и "
+            "бережно распаковывает его поверх кода. config.json, база и Excel не затрагиваются."
         )
         updater = Updater(config)
         u_cols = st.columns([1.2, 1.2, 2])
         st.markdown(
-            f"<div class='chip'>РўРµРєСѓС‰Р°СЏ РІРµСЂСЃРёСЏ: {updater.current_version}</div>",
+            f"<div class='chip'>Текущая версия: {updater.current_version}</div>",
             unsafe_allow_html=True,
         )
         st.write("")
-        if u_cols[0].button("рџ”Ќ РџСЂРѕРІРµСЂРёС‚СЊ РѕР±РЅРѕРІР»РµРЅРёРµ", type="primary", width="stretch"):
+        if u_cols[0].button("🔍 Проверить обновление", type="primary", width="stretch"):
             st.session_state.update_info = updater.check().as_dict()
-        if u_cols[1].button("рџ”„ РћР±РЅРѕРІРёС‚СЊ СЃРµР№С‡Р°СЃ", width="stretch"):
+        if u_cols[1].button("🔄 Обновить сейчас", width="stretch"):
             try:
                 info = updater.check()
                 st.session_state.update_info = info.as_dict()
                 if not info.available or not info.url:
-                    st.info("РќРѕРІС‹С… РІРµСЂСЃРёР№ РЅРµС‚.")
+                    st.info("Новых версий нет.")
                 else:
                     archive = updater.download(info.url)
                     result = updater.apply(archive)
                     st.success(
-                        f"РћР±РЅРѕРІР»РµРЅРёРµ {info.latest} СѓСЃС‚Р°РЅРѕРІР»РµРЅРѕ. Р¤Р°Р№Р»РѕРІ: {result['files']}, "
-                        f"СЂРµР·РµСЂРІРЅР°СЏ РєРѕРїРёСЏ: {result['backup_dir']}. {updater.restart_hint()}"
+                        f"Обновление {info.latest} установлено. Файлов: {result['files']}, "
+                        f"резервная копия: {result['backup_dir']}. {updater.restart_hint()}"
                     )
-                    st.session_state.flash = f"РћР±РЅРѕРІР»РµРЅРёРµ {info.latest} СѓСЃС‚Р°РЅРѕРІР»РµРЅРѕ. РџРµСЂРµР·Р°РїСѓСЃС‚РёС‚Рµ РїСЂРёР»РѕР¶РµРЅРёРµ."
+                    st.session_state.flash = f"Обновление {info.latest} установлено. Перезапустите приложение."
             except Exception as exc:  # noqa: BLE001
-                st.error(f"РћР±РЅРѕРІР»РµРЅРёРµ РЅРµ СѓСЃС‚Р°РЅРѕРІР»РµРЅРѕ: {type(exc).__name__}: {exc}")
+                st.error(f"Обновление не установлено: {type(exc).__name__}: {exc}")
 
         info_payload = st.session_state.get("update_info")
         if info_payload:
@@ -1390,21 +1390,21 @@ with tab_settings:
                 st.warning(info_payload["error"])
             elif info_payload.get("available"):
                 st.success(
-                    f"Р”РѕСЃС‚СѓРїРЅР° РІРµСЂСЃРёСЏ {info_payload['latest']} (СѓСЃС‚Р°РЅРѕРІР»РµРЅР° {info_payload['current']})."
+                    f"Доступна версия {info_payload['latest']} (установлена {info_payload['current']})."
                 )
                 if info_payload.get("notes"):
                     st.markdown(info_payload["notes"])
             else:
-                st.info(f"РЈСЃС‚Р°РЅРѕРІР»РµРЅР° РїРѕСЃР»РµРґРЅСЏСЏ РІРµСЂСЃРёСЏ {info_payload['current']}.")
+                st.info(f"Установлена последняя версия {info_payload['current']}.")
 
-        with st.expander("рџ›  Р¤РѕСЂРјР°С‚ РјР°РЅРёС„РµСЃС‚Р° latest.json"):
+        with st.expander("🛠 Формат манифеста latest.json"):
             st.code(
                 json.dumps(
                     {
                         "version": "1.1.0",
                         "url": "https://example.com/protector-1.1.0.zip",
-                        "sha256": "РЅРµРѕР±СЏР·Р°С‚РµР»СЊРЅРѕ",
-                        "notes": "Р§С‚Рѕ РЅРѕРІРѕРіРѕ",
+                        "sha256": "необязательно",
+                        "notes": "Что нового",
                         "published_at": "2026-12-01",
                     },
                     ensure_ascii=False,

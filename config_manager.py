@@ -35,20 +35,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ai": {
         "active_provider": "aitunnel",
         "temperature": 0.35,
-        "max_tokens": 1200,
+        "max_tokens": 400,
         "providers": {
             "aitunnel": {
                 "title": "AI Tunnel",
                 "base_url": "https://api.aitunnel.ru/v1",
                 "api_key": "",
-                "model": "gpt-4o-mini",
+                "model": "gemini-3.8-flash",
                 "enabled": True,
             },
             "neurozal": {
                 "title": "Neurozal",
                 "base_url": "https://api.neurozal.ru/v1",
                 "api_key": "",
-                "model": "DeepSeek-V4.1-Flash-1017",
+                "model": "gemini-3.8-flash",
                 "enabled": True,
             },
         },

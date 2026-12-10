@@ -100,6 +100,8 @@ _SUPPORT_CHAT_RE = re.compile(r"поддержк\w*\s+авито|авито\s+п
 _OUR_LISTING_RE = re.compile(r"диск|покраск|проточк|шиномонтаж|правк|сварк|ремонт\s+литых|кол[её]с|резин|пескостру", re.I)
 _OWN_MARKERS = {"out", "own", "mine", "self", "sent", "outgoing"}
 _INCOMING_MARKERS = {"in", "incoming", "inbound", "received"}
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+7|8)[\s\-()]*\d{3,4}[\s\-()]*\d{2,3}[\s\-()]*\d{2}[\s\-()]*\d{2}(?!\d)")
+_PHONE_ANNOTATION = "[Ответ менеджера содержит телефон; дальнейшее общение передано человеку.]"
 _PHOTO_ANNOTATION = "[Клиент приложил фото; содержимое изображения недоступно, нужна оценка мастера.]"
 _ATTACHMENT_ANNOTATION = "[Вложение]"
 _AUTH_ALERT_KEY = "auth:login-required"
@@ -261,6 +263,31 @@ def read_chat_history(page: Page, limit: int = 8) -> list[dict[str, str]]:
 
 def _preview_is_ours(preview: str) -> bool:
     return preview.lstrip().lower().startswith(("вы:", "вы :"))
+
+
+def _chat_is_stale(card_text: str, *, now: datetime | None = None) -> bool:
+    """Skip chats whose latest visible message is older than two hours."""
+    lines = [line.strip().lower() for line in (card_text or "").splitlines() if line.strip()]
+    timestamps = [line for line in lines if _PREVIEW_TIME_RE.fullmatch(line)]
+    if not timestamps:
+        return False
+    stamp = timestamps[-1]
+    current = now or datetime.now()
+    if stamp == "вчера" or re.fullmatch(r"\d{1,2}\.\d{1,2}(?:\.\d{2,4})?", stamp):
+        return True
+    if stamp == "сегодня":
+        return False
+    if re.fullmatch(r"\d{1,2}:\d{2}", stamp):
+        hour, minute = map(int, stamp.split(":"))
+        try:
+            message_time = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        except ValueError:
+            return False
+        age_seconds = (current - message_time).total_seconds()
+        if age_seconds < 0:
+            return False
+        return age_seconds > 2 * 60 * 60
+    return False
 
 
 def _message_attachment_kind(message) -> str | None:
@@ -453,7 +480,17 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                     continue
 
                 if _preview_is_ours(preview):
+                    if _PHONE_RE.search(preview):
+                        _pause_for_handover(key, name, preview)
+                        processed[key] = preview
+                        processed_changed = True
+                        save_processed(processed)
+                        log.info(f"Chat {idx+1} ({name}): manager phone preview detected; handed over")
+                        continue
                     log.info(f"Chat {idx+1} ({name}): last message is ours, skip")
+                    continue
+                if _chat_is_stale(row.inner_text()):
+                    log.info(f"Chat {idx+1} ({name}): latest message is older than two hours, skip")
                     continue
                 if processed.get(key) == preview:
                     log.info(f"Chat {idx+1} ({name}): already processed, skip")
@@ -486,7 +523,8 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                     log.info(f"Chat {idx+1} ({name}): non-studio listing, skip: {listing_reason}")
                     continue
 
-                # Читаем историю диалога
+                # Allow rapid consecutive client messages to settle into one turn.
+                time.sleep(4)
                 history = read_chat_history(page, limit=8)
                 if not history:
                     log.warning(f"Chat {idx+1}: no messages found")

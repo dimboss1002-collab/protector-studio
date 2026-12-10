@@ -97,6 +97,17 @@ class PidLockTests(unittest.TestCase):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_stale_chat_over_two_hours_is_skipped(self):
+        now = __import__("datetime").datetime(2026, 12, 10, 17, 0)
+        self.assertTrue(avito._chat_is_stale("Иван\nПокраска дисков\n14:00", now=now))
+        self.assertFalse(avito._chat_is_stale("Иван\nПокраска дисков\n16:00", now=now))
+        # Clock drift: timestamp slightly ahead of system time is fresh, not stale
+        self.assertFalse(avito._chat_is_stale("Иван\nПокраска дисков\n17:05", now=now))
+
+    def test_manager_phone_reply_is_recognized(self):
+        self.assertRegex("Вы: Позвоните 8 (8352) 59-07-99", avito._PHONE_RE)
+        self.assertRegex("+7 927 000-11-22", avito._PHONE_RE)
+
     def test_explicit_direction_only_and_system_priority(self):
         cases = [
             (message(attrs={"class": "message-count-container"}), None),
@@ -202,7 +213,7 @@ class MessageFlowTests(unittest.TestCase):
         }
         for name, value in values.items():
             self.patches[name] = self.stack.enter_context(patch.object(avito, name, return_value=value))
-        self.stack.enter_context(patch.object(avito.time, "sleep"))
+        self.sleep = self.stack.enter_context(patch.object(avito.time, "sleep"))
         self.row = Mock()
         self.row.inner_text.return_value = "Иван\nПокраска дисков\nСколько стоит?"
         self.row.get_attribute.return_value = "/profile/messenger/channel/123"
@@ -230,6 +241,30 @@ class MessageFlowTests(unittest.TestCase):
         avito.check_messages(page, {})
         self.patches["ask_brain"].assert_not_called()
         page.locator.return_value.first.press.assert_not_called()
+
+    def test_stale_chat_is_skipped_before_opening(self):
+        from datetime import datetime, timedelta
+
+        old_time = (datetime.now() - timedelta(hours=3)).strftime("%H:%M")
+        self.row.inner_text.return_value = f"Иван\nПокраска дисков\n{old_time}\nСколько стоит?"
+        page = page_with(message("Сколько стоит?", "incoming"))
+        avito.check_messages(page, {})
+        self.row.click.assert_not_called()
+        self.patches["ask_brain"].assert_not_called()
+
+    def test_phone_from_manager_preview_hands_over_and_pauses_chat(self):
+        self.row.inner_text.return_value = "Иван\nПокраска дисков\nВы: Позвоните 8 (8352) 59-07-99"
+        self.row.click = Mock()
+        page = page_with(message("Позвоните 8 (8352) 59-07-99", "outgoing"))
+        avito.check_messages(page, {})
+        self.row.click.assert_not_called()
+        self.patches["_pause_for_handover"].assert_called_once()
+        self.patches["ask_brain"].assert_not_called()
+
+    def test_message_flow_waits_for_consecutive_fragments(self):
+        page = page_with(message("Покраска дисков", "incoming"))
+        avito.check_messages(page, {})
+        self.sleep.assert_any_call(4)
 
     def test_existing_support_foreign_own_and_delivery_filters(self):
         for card, delivery in (

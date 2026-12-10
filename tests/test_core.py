@@ -342,7 +342,7 @@ class ConfigTests(BaseCase):
         self.config.set("ai.active_provider", "neurozal")
         provider = self.config.provider()
         self.assertEqual(provider["name"], "neurozal")
-        self.assertEqual(provider["model"], "DeepSeek-V4.1-Flash-1017")
+        self.assertEqual(provider["model"], "gemini-3.8-flash")
 
 
 class NotifierTests(BaseCase):

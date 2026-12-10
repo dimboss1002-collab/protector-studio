@@ -347,9 +347,9 @@ class AIConsultant:
                 messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": message})
         client, provider = self._client()
-        model = str(provider.get("model") or "gpt-4o-mini")
+        model = str(provider.get("model") or "gemini-3.8-flash")
         temperature = float(self.config.get("ai.temperature", 0.35) or 0.35)
-        max_tokens = int(self.config.get("ai.max_tokens", 1200) or 1200)
+        max_tokens = int(self.config.get("ai.max_tokens", 400) or 400)
         booking: dict[str, Any] | None = None
         try:
             try:

@@ -1,7 +1,7 @@
 """Телеграм-бот-калькулятор «PROTECTOR» (Чебоксары) — гибридный режим.
 
 Режим 1 (кнопки): мгновенный расчёт без токенов.
-Режим 2 (живой текст): через Нейрозал deepseek-v4.1-flash с историей и прайсом.
+Режим 2 (живой текст): через Нейрозал gemini-3.8-flash с историей и прайсом.
 
 Команда /update скачивает свежий архив с GitHub и обновляет код.
 Релиз: https://github.com/dimboss1002-collab/protector-avito-updates/raw/main/protector-avito.zip
@@ -196,11 +196,12 @@ def load_pricelist() -> str:
 
 
 DEFAULT_BASE_URL = "https://api.neurozal.ru/v1"
-DEFAULT_MODEL = "deepseek-v4.1-flash"
+DEFAULT_MODEL = "gemini-3.8-flash"
 # Актуальные имена моделей Нейрозала (алиасы приводятся к каноничному виду)
 MODEL_ALIASES = {
-    "deepseek-v4.1-flash": DEFAULT_MODEL,
-    "deepseek-v4.1-flash-1017": DEFAULT_MODEL,
+    "gemini-3.8-flash": DEFAULT_MODEL,
+    "deepseek-v4.1-flash": "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
     "deepseek-v4.1-chat": "DeepSeek-V4.1-Chat",
 }
 # Источники: Telegram-конфиг и корневой config.json (его правит Касса).
@@ -288,8 +289,9 @@ def clean_llm_text(text: str) -> str:
     if not t:
         return ""
     # теги размышлений (в т.ч. незакрытые)
-    t = re.sub(r"<\s*/?\s*(?:think|thinking|reasoning)\b[^>]*>", " ", t, flags=re.I)
+    t = re.sub(r"<\s*(think|thinking|reasoning)\b[^>]*>.*?<\s*/\s*\1\s*>", " ", t, flags=re.I | re.S)
     t = re.sub(r"<\s*(?:think|thinking|reasoning)\b[^>]*>.*$", " ", t, flags=re.I | re.S)
+    t = re.sub(r"<\s*/?\s*(?:think|thinking|reasoning)\b[^>]*>", " ", t, flags=re.I)
     # всё до последнего маркера черновика («Let's craft:» и т.п.)
     marks = list(_MARK_RE.finditer(t))
     if marks:
@@ -329,7 +331,7 @@ def ask_llm(user_message: str, chat_id: int) -> str:
     
     # Системный промпт с прайсом
     pricelist = load_pricelist()
-    system_prompt = f"""Выдавай ТОЛЬКО готовый короткий ответ клиенту на русском языке (2–4 предложения). Категорически запрещено писать рассуждения, черновики и английский текст.
+    system_prompt = f"""Выдавай ТОЛЬКО готовый короткий ответ клиенту на русском языке (2–4 предложения). Категорически запрещено показывать внутренние рассуждения, сомнения, варианты, черновики и самоисправления в любом виде (например, «стоп, точно по прайсу»). Сразу выдавай только финальный чистый и уверенный ответ мастера-приёмщика, без воды.
 Ты — старший менеджер студии реставрации дисков и бережного шиномонтажа «PROTECTOR» (Чебоксары, Мясокомбинатский проезд, 14к1, тел. 8 (8352) 59-07-99).
 Отвечай вежливо, коротко и точно по прайсу. При необходимости уточняй детали или предлагай прислать фото дисков.
 ВАЖНО: если клиент НЕ указал диаметр (радиус R) дисков или объём работ, категорически запрещено называть цену наугад. Вежливо поприветствуй клиента, уточни диаметр (R), нужен ли комплект (4 шт.) или один диск, какие работы требуются (покраска, проточка, правка, сварка) и попроси прислать фото дисков для точного расчёта.
@@ -352,13 +354,16 @@ def ask_llm(user_message: str, chat_id: int) -> str:
     
     url = cfg['base_url'].rstrip('/') + '/chat/completions'
     headers = {'Authorization': f"Bearer {cfg['api_key']}", 'Content-Type': 'application/json'}
-    payload = {'model': cfg['model'], 'messages': messages, 'temperature': 0.35, 'max_tokens': 1000}
+    payload = {'model': cfg['model'], 'messages': messages, 'temperature': 0.25, 'max_tokens': 400}
     for attempt in range(2):
         try:
             resp = _post_llm(url, headers, payload)
             resp.raise_for_status()
             data = resp.json()
             message = (data.get('choices') or [{}])[0].get('message') or {}
+            if message.get('reasoning_content'):
+                message = dict(message)
+                message.pop('reasoning_content', None)
             answer = clean_llm_text(message.get('content') or '')
             if not answer:
                 raise ValueError('пустой ответ модели')

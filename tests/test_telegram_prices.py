@@ -51,7 +51,10 @@ class TelegramTests(unittest.TestCase):
     def test_retry_success_and_eight_message_history(self):
         cfg={'api_key':'fake','enabled':True,'base_url':'https://example.invalid','model':'fake'}
         response=Mock()
-        response.json.return_value={'choices':[{'message':{'content':'Стоимость уточним по диаметру диска.'}}]}
+        response.json.return_value={'choices':[{'message':{
+            'content':'<think>Стоп, сомневаюсь. </think>Стоимость уточним по диаметру диска.',
+            'reasoning_content':'Внутреннее рассуждение не должно попасть клиенту.',
+        }}]}
         bot.CHAT_HISTORY[1]=deque([('user' if i%2==0 else 'assistant',str(i)) for i in range(8)],maxlen=8)
         with patch.object(bot,'load_llm_config',return_value=cfg),patch.object(bot,'_post_llm',side_effect=[requests.Timeout(),response]) as post,patch.object(bot.time,'sleep') as sleep:
             answer=bot.ask_llm('Сколько стоит?',1)

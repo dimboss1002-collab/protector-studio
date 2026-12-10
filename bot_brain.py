@@ -43,8 +43,9 @@ def clean_llm_text(text: str) -> str:
     t = (text or "").strip()
     if not t:
         return ""
-    t = re.sub(r"<\s*/?\s*(?:think|thinking|reasoning)\b[^>]*>", " ", t, flags=re.I)
+    t = re.sub(r"<\s*(think|thinking|reasoning)\b[^>]*>.*?<\s*/\s*\1\s*>", " ", t, flags=re.I | re.S)
     t = re.sub(r"<\s*(?:think|thinking|reasoning)\b[^>]*>.*$", " ", t, flags=re.I | re.S)
+    t = re.sub(r"<\s*/?\s*(?:think|thinking|reasoning)\b[^>]*>", " ", t, flags=re.I)
     marks = list(_MARK_RE.finditer(t))
     if marks:
         t = t[marks[-1].end():]
@@ -135,11 +136,9 @@ def get_llm_credentials(config: dict[str, Any] | None = None) -> tuple[str, str,
         or cfg.get("model")
         or cfg.get("neuro_model")
         or (cfg.get("ai", {}).get("providers", {}).get("neurozal", {}).get("model"))
-        or "deepseek-v4.1-flash"
+        or "gemini-3.8-flash"
     )
-    model = str(model).strip()
-    if not model or model.lower() in ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"):
-        model = "deepseek-v4.1-flash"
+    model = str(model).strip() or "gemini-3.8-flash"
 
     return str(api_key).strip(), str(base_url).strip().rstrip("/"), model
 
@@ -185,7 +184,7 @@ def ask_brain(history: list[dict], config: dict | None = None, *, raise_errors: 
     pricelist_text = get_pricelist().strip()
 
     system_prompt = f"""Ты — опытный мастер-приёмщик студии реставрации дисков и шиномонтажа «PROTECTOR» (г. Чебоксары, Мясокомбинатский проезд, 14к1, работаем ежедневно с 09:00 до 20:00).
-Твой стиль общения: живой, вежливый, уверенный, хлёсткий и строго по делу. Без шаблонных вступлений, лишних реверансов и длинных рассуждений. Ответ 2–4 ёмких предложения.
+Твой стиль общения: живой, вежливый, уверенный, хлёсткий и строго по делу. Без шаблонных вступлений, лишних реверансов и длинных рассуждений. Ответ максимум 3–4 коротких предложения, без воды. Никогда не рассуждай вслух, не показывай ход мыслей, сомнения, варианты, черновики, оговорки или самоисправления (включая «стоп», «точно по прайсу», «сейчас проверю»). Сразу выдавай только финальный чистый и уверенный ответ мастера-приёмщика клиенту.
 
 ПРАВИЛА КОНСУЛЬТАЦИИ:
 1. ЦЕНА: Внимательно изучи ВСЮ предыдущую переписку. Если радиус (R) дисков уже звучал в диалоге — СРАЗУ называй точную цену за комплект из 4 дисков по нашему прайс-листу (с указанием, что включено: пескоструй, грунт, покраска, лак, гарантия 2 года). Если радиус не указан — вежливо и коротко уточни его.

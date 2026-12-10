@@ -167,7 +167,8 @@ class SandboxSettingsTests(unittest.TestCase):
         upstream = stream_response(
             {"role": "assistant"}, {"reasoning_content": "Внутренние рассуждения"},
             {"content": "Покраска комплекта "}, {"content": None},
-            {"content": "стоит 14500 рублей."}, {},
+            {"reasoning_content": "внутренние рассуждения"},
+            {"content": "<think>Стоп, сейчас проверю. </think>стоит 14500 рублей."}, {},
         )
         body = upstream.text.replace("\n\n", "\n\n: PING\n\nevent: message\n")
         body += 'data: this must not be parsed after DONE\n'

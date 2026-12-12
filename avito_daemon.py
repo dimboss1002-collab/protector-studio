@@ -97,15 +97,71 @@ def save_processed(processed: dict[str, str]) -> None:
 _CHAT_LINK_SELECTOR = "a[href*='/profile/messenger/channel/']"
 _PREVIEW_TIME_RE = re.compile(r"^(?:\d{1,2}:\d{2}|сегодня|вчера|пн|вт|ср|чт|пт|сб|вс|\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)$", re.I)
 _SUPPORT_CHAT_RE = re.compile(r"поддержк\w*\s+авито|авито\s+поддержк\w*|команда\s+авито|клиентская\s+поддержка", re.I)
-_OUR_LISTING_RE = re.compile(r"диск|покраск|проточк|шиномонтаж|правк|сварк|ремонт\s+литых|кол[её]с|резин|пескостру", re.I)
-_OWN_MARKERS = {"out", "own", "mine", "self", "sent", "outgoing"}
-_INCOMING_MARKERS = {"in", "incoming", "inbound", "received"}
+_SERVICE_LISTING_RE = re.compile(
+    r"диск|покраск|проточк|шиномонтаж|правк|сварк|ремонт\s+литых|кол[ёе]с|резин|пескостру|вулканизац|хранение|балансировка",
+    re.I,
+)
+_DISK_SALE_RE = re.compile(
+    r"\b(куплю|продам|продажа|распродажа|авторазборка|запчасти)\b.*\b(диск|колесо|резина)",
+    re.I,
+)
+_OUR_LISTING_RE = _SERVICE_LISTING_RE
+_OWN_MARKERS = {"out", "own", "mine", "self", "sent", "outgoing", "right", "blue"}
+_INCOMING_MARKERS = {"in", "incoming", "inbound", "received", "left", "beige"}
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+7|8)[\s\-()]*\d{3,4}[\s\-()]*\d{2,3}[\s\-()]*\d{2}[\s\-()]*\d{2}(?!\d)")
 _PHONE_ANNOTATION = "[Ответ менеджера содержит телефон; дальнейшее общение передано человеку.]"
 _PHOTO_ANNOTATION = "[Клиент приложил фото; содержимое изображения недоступно, нужна оценка мастера.]"
 _ATTACHMENT_ANNOTATION = "[Вложение]"
 _AUTH_ALERT_KEY = "auth:login-required"
 _auth_alert_active = False
+
+KASSA_ALERT_ENDPOINT = "http://127.0.0.1:8501/api/avito-alerts"
+
+_BOOKING_RE = re.compile(
+    r"запис\w*|записаться|запишите|"
+    r"хочу\s+(?:бы\s+)?приехать|когда\s+(?:можно\s+)?приехать|подъехать|подъеду|подъедем|приеду|приехать|приезжать|"
+    r"свободн\w*\s*(?:врем\w*|окн\w*|мест\w*)|есть\s+(?:ли\s+)?(?:окно|время|место)|"
+    r"(?:могу|хотел(?:а)?|буду)\s+(?:приехать\s+)?(?:сегодня|завтра|послезавтра)|"
+    r"\b(?:в|к|на)\s+\d{1,2}(?:[:.]\d{2})?\s*(?:час\w*|утра|дня|вечера)?\b|"
+    r"\b(?:[01]?\d|2[0-3])[:.][0-5]\d\b",
+    re.I,
+)
+
+_MANAGER_INTERVENTION_RE = re.compile(
+    r"(?<!\d)(?:\+7|8)[\s\-()]*\d{3,4}[\s\-()]*\d{2,3}[\s\-()]*\d{2}[\s\-()]*\d{2}(?!\d)|"
+    r"позвон\w*|перезвон\w*|набер\w*|я\s+мастер|администратор|менеджер",
+    re.I,
+)
+
+
+def _is_booking_or_contact_request(text: str) -> bool:
+    """Проверяет, содержит ли сообщение клиента запрос на запись, указание времени или телефон."""
+    if not text:
+        return False
+    return bool(_BOOKING_RE.search(text) or _PHONE_RE.search(text))
+
+
+def _send_kassa_http_alert(chat_key: str, name: str, text: str, chat_url: str) -> bool:
+    """Отправляет уведомление в Кассу по HTTP (127.0.0.1:8501) для мгновенного показа баннера."""
+    try:
+        import urllib.request
+        payload = json.dumps({
+            "client_name": name,
+            "message_preview": text[:500],
+            "chat_url": chat_url,
+            "chat_key": chat_key,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            KASSA_ALERT_ENDPOINT,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return resp.status in (200, 201)
+    except Exception as e:
+        log.debug("HTTP alert to Kassa (%s) failed: %s", KASSA_ALERT_ENDPOINT, e)
+        return False
 
 
 def find_chat_links(page: Page, limit: int = 7) -> list:
@@ -227,6 +283,14 @@ def _message_role(el) -> str | None:
     return None
 
 
+def _clean_message_text(text: str) -> str:
+    """Очищает текст сообщения от служебных строк времени и статусов доставки в конце."""
+    lines = [line.strip() for line in (text or "").splitlines()]
+    while lines and re.fullmatch(r"(?:\d{1,2}:\d{2}|прочитано|доставлено|отправлено)", lines[-1], re.I):
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
 def read_chat_history(page: Page, limit: int = 8) -> list[dict[str, str]]:
     """Читает последние сообщения открытого диалога в хронологическом порядке."""
     history: list[dict[str, str]] = []
@@ -244,7 +308,8 @@ def read_chat_history(page: Page, limit: int = 8) -> list[dict[str, str]]:
                 return []
             continue
         try:
-            text = msg.inner_text().strip()
+            raw_text = msg.inner_text().strip()
+            text = _clean_message_text(raw_text)
         except Exception:
             text = ""
         attachment = _message_attachment_kind(msg)
@@ -259,6 +324,44 @@ def read_chat_history(page: Page, limit: int = 8) -> list[dict[str, str]]:
             continue
         history.append({"role": role, "content": text})
     return history
+
+
+def _send_chat_reply(page: Page, text: str) -> bool:
+    """Вводит ответ в поле ввода и отправляет сообщение."""
+    try:
+        input_field = page.locator("[data-marker='reply/input']").first
+        input_field.fill(text)
+        time.sleep(1)
+        input_field.press("Enter")
+        try:
+            send_btn = page.locator("[data-marker='reply/send']").first
+            if send_btn.is_visible():
+                send_btn.click()
+        except Exception:
+            pass
+        time.sleep(2)
+        return True
+    except Exception as e:
+        log.error(f"Failed to send reply: {e}")
+        return False
+
+
+def _return_to_chat_list(page: Page) -> None:
+    """Возвращается в список диалогов, если открыт отдельный канал."""
+    try:
+        back_btn = page.locator("[data-marker='navigation/back']").first
+        if back_btn.count() > 0 and back_btn.is_visible():
+            back_btn.click()
+            time.sleep(1)
+            return
+    except Exception:
+        pass
+    try:
+        if "/channel/" in getattr(page, "url", ""):
+            page.goto("https://www.avito.ru/profile/messenger", wait_until="domcontentloaded", timeout=15000)
+            time.sleep(1)
+    except Exception:
+        pass
 
 
 def _preview_is_ours(preview: str) -> bool:
@@ -377,6 +480,9 @@ def _chat_url(chat_key: str) -> str:
 
 
 def _record_avito_alert(chat_key: str, name: str, text: str, *, deduplicate: bool = False) -> bool:
+    chat_url = _chat_url(chat_key)
+    # Гарантированная отправка по HTTP в локальную Кассу (127.0.0.1:8501)
+    _send_kassa_http_alert(chat_key, name, text, chat_url)
     try:
         KASSA_DB.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(str(KASSA_DB), timeout=10) as conn:
@@ -402,7 +508,7 @@ def _record_avito_alert(chat_key: str, name: str, text: str, *, deduplicate: boo
                 return True
             conn.execute(
                 "INSERT INTO avito_alerts(created_at,client_name,message_preview,chat_url,is_read,chat_key) VALUES(?,?,?,?,0,?)",
-                (datetime.now().isoformat(timespec="seconds"), name, text[:500], _chat_url(chat_key), chat_key),
+                (datetime.now().isoformat(timespec="seconds"), name, text[:500], chat_url, chat_key),
             )
         return True
     except (sqlite3.Error, OSError) as exc:
@@ -488,7 +594,7 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                     continue
 
                 if _preview_is_ours(preview):
-                    if _PHONE_RE.search(preview):
+                    if _MANAGER_INTERVENTION_RE.search(preview):
                         _pause_for_handover(key, name, preview)
                         processed[key] = preview
                         processed_changed = True
@@ -512,99 +618,113 @@ def check_messages(page: Page, cfg: dict[str, Any]) -> None:
                     log.info(f"Chat {idx+1} ({name}): sidebar card is not our service listing, skip")
                     continue
 
-                row.click()
-                time.sleep(2)
-                if _check_login_loss(page):
-                    return
-
-                # ФИЛЬТР 2: Проверять отсутствие кнопки/ссылки «Купить», «Купить с доставкой»
-                # и системных плашек «можно заказать с Авито Доставкой»
-                if _is_delivery_or_foreign_listing(page):
-                    log.info(f"Chat {idx+1} ({name}): обнаружена доставка/кнопка Купить (чужое объявление), skip (Фильтр 2)")
-                    continue
-
-                is_our_listing, listing_reason = _chat_has_our_listing(page, card_text)
-                if not is_our_listing:
-                    log.info(f"Chat {idx+1} ({name}): non-studio listing, skip: {listing_reason}")
-                    continue
-
-                # Allow rapid consecutive client messages to settle into one turn.
-                time.sleep(4)
-                history = read_chat_history(page, limit=8)
-                if not history:
-                    log.warning(f"Chat {idx+1}: no messages found")
-                    continue
-
-                # ФИЛЬТР 3: Проверять, что последнее сообщение написано именно клиентом (role == 'user'),
-                # а не менеджером студии и не системным блоком
-                last_msg = history[-1]
-                if last_msg.get("role") != "user":
-                    log.info(f"Chat {idx+1}: last message role is {last_msg.get('role')} (not user), skip (Фильтр 3)")
-                    continue
-
-                last_content = (last_msg.get("content") or "").strip()
-                if not last_content:
-                    log.info(f"Chat {idx+1}: empty user message content, skip (Фильтр 3)")
-                    continue
-
-                # Системные события оформления заказов/доставки
-                if re.search(r"заказ\s+оформлен|товар\s+отправлен|авито\s+доставк|вы\s+оформили\s+заказ|посылка", last_content, re.I):
-                    log.info(f"Chat {idx+1}: last message is system delivery event, skip (Фильтр 3)")
-                    continue
-
-                log.info(f"Chat {idx+1}: Incoming client message: {last_content[:100]}")
-
-                has_photo = _PHOTO_ANNOTATION in last_content
-                plain_content = last_content.replace(_PHOTO_ANNOTATION, "").strip()
-                if has_photo and plain_content:
-                    _record_avito_alert(key, name, last_content)
-
-                # Фото с текстом передаём в brain с пометкой; фото без текста
-                # и отдельные файлы по-прежнему требуют оценки мастера.
-                if not plain_content or last_content == _ATTACHMENT_ANNOTATION:
-                    response = "Фото получили, спасибо! Передал мастеру на оценку — скоро вернёмся с точным расчётом"
-                    input_field = page.locator("[data-marker='reply/input']").first
-                    input_field.fill(response)
-                    time.sleep(1)
-                    input_field.press("Enter")
+                try:
+                    row.click()
                     time.sleep(2)
+                    if _check_login_loss(page):
+                        return
+
+                    # ФИЛЬТР 2: Проверять отсутствие кнопки/ссылки «Купить», «Купить с доставкой»
+                    # и системных плашек «можно заказать с Авито Доставкой»
+                    if _is_delivery_or_foreign_listing(page):
+                        log.info(f"Chat {idx+1} ({name}): обнаружена доставка/кнопка Купить (чужое объявление), skip (Фильтр 2)")
+                        continue
+
+                    is_our_listing, listing_reason = _chat_has_our_listing(page, card_text)
+                    if not is_our_listing:
+                        log.info(f"Chat {idx+1} ({name}): non-studio listing, skip: {listing_reason}")
+                        continue
+
+                    # Allow rapid consecutive client messages to settle into one turn.
+                    time.sleep(4)
+                    history = read_chat_history(page, limit=8)
+                    if not history:
+                        log.warning(f"Chat {idx+1}: no messages found")
+                        continue
+
+                    # ФИЛЬТР 3: Проверять, что последнее сообщение написано именно клиентом (role == 'user'),
+                    # а не менеджером студии и не системным блоком
+                    last_msg = history[-1]
+                    if last_msg.get("role") != "user":
+                        last_text = last_msg.get("content") or ""
+                        if _MANAGER_INTERVENTION_RE.search(last_text):
+                            _pause_for_handover(key, name, last_text)
+                            log.info(f"Chat {idx+1} ({name}): manager intervention detected in history; handed over and paused")
+                        else:
+                            log.info(f"Chat {idx+1}: last message role is {last_msg.get('role')} (not user), skip (Фильтр 3)")
+                        continue
+
+                    last_content = (last_msg.get("content") or "").strip()
+                    if not last_content:
+                        log.info(f"Chat {idx+1}: empty user message content, skip (Фильтр 3)")
+                        continue
+
+                    # Системные события оформления заказов/доставки
+                    if re.search(r"заказ\s+оформлен|товар\s+отправлен|авито\s+доставк|вы\s+оформили\s+заказ|посылка", last_content, re.I):
+                        log.info(f"Chat {idx+1}: last message is system delivery event, skip (Фильтр 3)")
+                        continue
+
+                    log.info(f"Chat {idx+1}: Incoming client message: {last_content[:100]}")
+
+                    has_photo = _PHOTO_ANNOTATION in last_content
+                    plain_content = last_content.replace(_PHOTO_ANNOTATION, "").strip()
+                    if has_photo and plain_content:
+                        _record_avito_alert(key, name, last_content)
+
+                    # Фото с текстом передаём в brain с пометкой; фото без текста
+                    # и отдельные файлы по-прежнему требуют оценки мастера.
+                    if not plain_content or last_content == _ATTACHMENT_ANNOTATION:
+                        response = "Фото получили, спасибо! Передал мастеру на оценку — скоро вернёмся с точным расчётом"
+                        _send_chat_reply(page, response)
+                        processed[key] = preview
+                        processed_changed = True
+                        save_processed(processed)
+                        _pause_for_handover(key, name, last_content)
+                        log.info(f"Chat {idx+1} ({name}): attachment confirmed; handed over and paused")
+                        continue
+
+                    booking_request = _is_booking_or_contact_request(last_content)
+
+                    # Генерация ответа через bot_brain.ask_brain
+                    live_cfg = load_config()
+                    generated = ask_brain(history, live_cfg)
+                    if not generated or not generated.strip():
+                        log.error(f"Chat {idx+1} ({name}): bot_brain returned empty reply; skip for human")
+                        if booking_request:
+                            _pause_for_handover(key, name, last_content)
+                            processed[key] = preview
+                            processed_changed = True
+                            save_processed(processed)
+                            log.info(f"Chat {idx+1} ({name}): booking request handed over and paused")
+                        continue
+
+                    response = sanitize_for_avito(generated)
+                    if not response or not response.strip():
+                        log.error(f"Chat {idx+1} ({name}): reply became empty after sanitize; skip for human")
+                        if booking_request:
+                            _pause_for_handover(key, name, last_content)
+                            processed[key] = preview
+                            processed_changed = True
+                            save_processed(processed)
+                            log.info(f"Chat {idx+1} ({name}): booking request handed over and paused")
+                        continue
+
+                    log.info(f"Chat {idx+1}: Generated response: {response[:100]}")
+
+                    # Отправка ответа
+                    _send_chat_reply(page, response)
+
                     processed[key] = preview
                     processed_changed = True
                     save_processed(processed)
-                    _pause_for_handover(key, name, last_content)
-                    log.info(f"Chat {idx+1} ({name}): attachment confirmed; handed over and paused")
-                    continue
+                    if booking_request:
+                        _pause_for_handover(key, name, last_content)
+                        log.info(f"Chat {idx+1} ({name}): booking request handled; handed over and paused")
 
-                booking_request = bool(re.search(r"запис\w*|записаться|запишите|приехать|приезжать|свободн\w* (?:время|окно)", last_content, re.I))
-
-                # Генерация ответа через bot_brain.ask_brain
-                live_cfg = load_config()
-                generated = ask_brain(history, live_cfg)
-                if not generated or not generated.strip():
-                    log.error(f"Chat {idx+1} ({name}): bot_brain returned empty reply; skip for human")
-                    continue
-
-                response = sanitize_for_avito(generated)
-                if not response or not response.strip():
-                    log.error(f"Chat {idx+1} ({name}): reply became empty after sanitize; skip for human")
-                    continue
-
-                log.info(f"Chat {idx+1}: Generated response: {response[:100]}")
-
-                # Отправка: [data-marker='reply/input'] + Enter
-                input_field = page.locator("[data-marker='reply/input']").first
-                input_field.fill(response)
-                time.sleep(1)
-                input_field.press("Enter")
-                time.sleep(2)
-
-                processed[key] = preview
-                processed_changed = True
-                save_processed(processed)
-                if booking_request and not has_photo:
-                    _record_avito_alert(key, name, last_content)
-
-                log.info(f"Chat {idx+1}: Response sent successfully")
+                    log.info(f"Chat {idx+1}: Response sent successfully")
+                finally:
+                    if "/channel/" in getattr(page, "url", ""):
+                        _return_to_chat_list(page)
 
             except Exception as e:
                 log.error(f"Chat {idx+1}: Error processing: {e}")
